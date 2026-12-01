@@ -273,31 +273,33 @@ export interface AuditLogEntry {
 export interface ParsedInvoiceItem {
   medicineName: string;
   genericName: string;
-  dosageForm: DosageForm;
+  dosageForm: DosageForm | null;
   strength: string;
-  category: MedicineCategory;
+  category: MedicineCategory | null;
   batchNumber: string;
   mfgDate: string;
   expiryDate: string;
-  quantity: number;
-  freeQty?: number;
-  packSize?: number;
+  quantity: number | null;
+  freeQty: number | null;
+  packSize?: number | null;
   packUnit?: string;
-  purchaseCost: number; // Per-pack purchase cost after invoice discount, excluding GST
+  purchaseCost: number | null; // Per-pack purchase cost after invoice discount, excluding GST
   tradePrice?: number | null; // Printed per-pack PTR/trade price before invoice discount
-  sellingMrp: number; // Pack MRP
-  taxableAmount?: number; // Extracted line taxable amount, excluding GST
-  gstAmount?: number; // Extracted line GST amount
-  unitMrp?: number; // Loose unit MRP = sellingMrp / packSize
-  unitPurchaseCost?: number;
-  totalBaseUnits?: number; // (quantity + freeQty) * packSize
-  gstRate: number;
+  sellingMrp: number | null; // Pack MRP
+  taxableAmount?: number | null; // Extracted line taxable amount, excluding GST
+  gstAmount?: number | null; // Extracted line GST amount
+  unitMrp?: number | null; // Loose unit MRP = sellingMrp / packSize
+  unitPurchaseCost?: number | null;
+  totalBaseUnits?: number | null; // (quantity + freeQty) * packSize
+  gstRate: number | null;
   hsnCode: string;
   rackLocation?: string;
   matchedMedicineId?: string | null;
   matchType?: 'exact' | 'partial' | 'new';
   matchReason?: string;
   selected?: boolean;
+  missingFields?: string[];
+  extractionWarnings?: string[];
 }
 
 export interface ParsedInvoice {
@@ -308,9 +310,9 @@ export interface ParsedInvoice {
     gstin?: string;
   };
   items: ParsedInvoiceItem[];
-  totalTaxable: number;
-  totalGst: number;
-  netAmount: number;
+  totalTaxable: number | null;
+  totalGst: number | null;
+  netAmount: number | null;
   validationWarnings?: string[];
   summary?: string;
   rawImage?: string;

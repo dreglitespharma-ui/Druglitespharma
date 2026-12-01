@@ -6,11 +6,13 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import { createInvoiceGeminiError, INVOICE_GEMINI_MODELS } from './src/utils/geminiInvoiceModels';
+import type { ParsedInvoiceItem } from './src/types/pharmacy';
 import {
   buildOpenRouterInvoiceRequest,
   DEFAULT_OPENROUTER_INVOICE_MODEL,
   extractOpenRouterInvoiceText,
 } from './src/utils/openRouterInvoice';
+import { INVOICE_CATEGORIES, INVOICE_DOSAGE_FORMS, normalizeInvoiceDraftItems } from './src/utils/invoiceDraft';
 
 dotenv.config();
 
@@ -346,88 +348,6 @@ async function startServer() {
     });
   });
 
-  // Helper functions for pharma data normalization
-  function toYearMonth(year: string, month: string): string {
-    const yearNumber = Number(year);
-    const monthNumber = Number(month);
-    if (!Number.isInteger(yearNumber) || yearNumber < 1900 || yearNumber > 2199 || monthNumber < 1 || monthNumber > 12) {
-      return '';
-    }
-    return `${yearNumber}-${String(monthNumber).padStart(2, '0')}`;
-  }
-
-  function normalizeExpiryDate(rawExp: any): string {
-    if (!rawExp || typeof rawExp !== 'string') return '';
-    const clean = rawExp.trim().toUpperCase();
-    if (/^\d{4}[-/]\d{2}$/.test(clean)) return toYearMonth(clean.slice(0, 4), clean.slice(5));
-
-    const m1 = clean.match(/^(\d{1,2})[\/\-](\d{4})$/);
-    if (m1) {
-      return toYearMonth(m1[2], m1[1]);
-    }
-
-    const m2 = clean.match(/^(\d{1,2})[\/\-](\d{2})$/);
-    if (m2) {
-      const m = m2[1].padStart(2, '0');
-      let y = parseInt(m2[2], 10);
-      const fullY = y < 100 ? (y < 70 ? 2000 + y : 1900 + y) : y;
-      return toYearMonth(String(fullY), m);
-    }
-
-    const months: Record<string, string> = {
-      JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06',
-      JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12'
-    };
-    for (const [name, num] of Object.entries(months)) {
-      if (clean.includes(name)) {
-        const yearMatch = clean.match(/(\d{4}|\d{2})$/);
-        if (yearMatch) {
-          let y = parseInt(yearMatch[1], 10);
-          if (y < 100) y = 2000 + y;
-          return toYearMonth(String(y), num);
-        }
-      }
-    }
-
-    return '';
-  }
-
-  function parsePackSize(packStr: any, dosageForm?: string): { packSize: number; packUnit: string } {
-    if (typeof packStr === 'number' && Number.isInteger(packStr) && packStr > 0) {
-      return { packSize: Math.floor(packStr), packUnit: `Pack of ${Math.floor(packStr)}` };
-    }
-    if (typeof packStr === 'number') return { packSize: 0, packUnit: '' };
-    const str = String(packStr || '').trim().toLowerCase();
-    
-    const m1 = str.match(/(\d+)\s*[x\*]\s*(\d+)/i);
-    if (m1) {
-      const size = parseInt(m1[2], 10);
-      return size > 0 ? { packSize: size, packUnit: `Strip of ${size}` } : { packSize: 0, packUnit: '' };
-    }
-
-    const m2 = str.match(/(\d+)\s*(?:'s|s|tabs?|caps?|units?|tablets?)/i);
-    if (m2) {
-      const size = parseInt(m2[1], 10);
-      return size > 0 ? { packSize: size, packUnit: `Strip of ${size}` } : { packSize: 0, packUnit: '' };
-    }
-
-    const m3 = str.match(/(\d+)\s*(?:ml|gm|mg|vial|amp)/i);
-    if (m3) {
-      return { packSize: 1, packUnit: `${m3[0].toUpperCase()}` };
-    }
-
-    return { packSize: 0, packUnit: '' };
-  }
-
-  function cleanHsnCode(rawHsn: any): string {
-    if (!rawHsn) return '';
-    const clean = String(rawHsn).replace(/\D/g, '').trim();
-    if (clean.length >= 4 && clean.length <= 8) {
-      return clean;
-    }
-    return '';
-  }
-
   // Invoice parsing endpoint with Gemini primary and OpenRouter fallback
   app.post('/api/gemini/parse-invoice', authenticateStaff, async (req, res) => {
     try {
@@ -490,14 +410,14 @@ The invoice can be in ANY pharmaceutical layout:
 
 COLUMN HEADING SYNONYMS & FALLBACK RULES:
 1. Product Name / Description: "Description", "Particulars", "Item Name", "Product", "Drug Name", "Medicine", "Item Description"
-2. Pack Size / Packing: "Pack", "Pkg", "Packing", "Size", "Pck", "Packaging" (e.g. "10's", "1x15", "10x10", "15 TAB", "100 ML", "1 VIAL", "1 STRIP", "10T") -> Extract integer packSize (e.g. 10, 15, 100) and descriptive packUnit.
+2. Pack Size / Packing: "Pack", "Pkg", "Packing", "Size", "Pck", "Packaging" (e.g. "10's", "1x15", "10x10", "15 TAB", "100 ML", "1 VIAL", "1 STRIP", "10T") -> Extract integer packSize (e.g. 10, 15, 100) and descriptive packUnit. If unreadable, return null.
 3. HSN / SAC Code: "HSN", "HSN/SAC", "Commodity", "Tariff", "Code" (Must be 4 to 8 digits, typically starting with 3004, e.g. 30049099, 30041010, 30042099, 30045020).
-4. Batch Number: "Batch", "Batch No.", "B.No.", "Lot", "Lot No", "Batch/Lot".
-5. Expiry Date: "Exp", "Exp. Date", "Expiry", "Exp Date", "Val", "Validity", "EXP.DT", "EXP", "E.D.". You MUST normalize into standard "YYYY-MM" format (e.g. "05/27" -> "2027-05", "MAY 28" -> "2028-05", "11/2026" -> "2026-11").
-6. Quantity: "Qty", "Quantity", "Billed Qty", "Units", "Packs", "Nos" (Integer >= 1).
-7. Free / Scheme Quantity: "Free", "Free Qty", "F.Qty", "Scheme", "Sch", "Bonus" (Integer, default 0).
+4. Batch Number: "Batch", "Batch No.", "B.No.", "Lot", "Lot No", "Batch/Lot". If unreadable or absent, return null; never infer it.
+5. Expiry Date: "Exp", "Exp. Date", "Expiry", "Exp Date", "Val", "Validity", "EXP.DT", "EXP", "E.D.". Normalize legible dates into standard "YYYY-MM" format (e.g. "05/27" -> "2027-05", "MAY 28" -> "2028-05", "11/2026" -> "2026-11"). If unreadable or absent, return null.
+6. Quantity: "Qty", "Quantity", "Billed Qty", "Units", "Packs", "Nos" (Integer >= 1). If unreadable or absent, return null; never infer a quantity.
+7. Free / Scheme Quantity: "Free", "Free Qty", "F.Qty", "Scheme", "Sch", "Bonus" (Integer >= 0). If unreadable or absent, return null; do not assume zero.
 8. Trade Price / PTR: "PTR", "Trade Price", "Trade Rate", "Price to Retailer", "PTS", "Rate/Pack", "Rate". Extract the printed per-pack trade price BEFORE invoice discount as tradePrice. Never put MRP or taxable line total in this field. If not legible, return null.
-9. MRP: "MRP", "M.R.P.", "Max Retail Price". Extract the printed per-pack MRP as sellingMrp. Never use MRP as tradePrice or purchaseCost and never estimate it; use 0 only if absent and add a verification warning.
+9. MRP: "MRP", "M.R.P.", "Max Retail Price". Extract the printed per-pack MRP as sellingMrp. Never use MRP as tradePrice or purchaseCost and never estimate it; return null if absent or unreadable.
 10. GST %: "GST%", "Tax%", "IGST%", "CGST%+SGST%" (Total tax percentage, usually 5, 12, or 18).
 
 PRICE AND TAX CALCULATION RULES (IMPORTANT):
@@ -510,13 +430,14 @@ PRICE AND TAX CALCULATION RULES (IMPORTANT):
 - quantity is the billed quantity only. Do not include freeQty in taxable value or invoice totals.
 - Use printed line taxable amounts and line GST amounts to cross-check the extracted quantity, rate, discount, and tax. Do not invent values to force a match; when a value is unclear, extract the best legible value and mention that it needs human verification in the summary.
 - Copy the invoice's printed taxable, total GST, and net payable header totals into totalTaxable, totalGst, and netAmount. Do not substitute calculated totals for printed totals. If a printed total is absent or unreadable, use null for that header value.
+- For any unreadable or absent field, return null and preserve the rest of the line item. Never guess or invent medicine, batch, expiry, billed quantity, free quantity, or pack details.
 - Totals are also the sum of the per-item taxableAmount and gstAmount, with each line rounded to two decimal places. Never force row values to match a header total by changing a legible quantity or price.
 
 Existing Pharmacy Catalog for Matching:
 ${JSON.stringify(catalogSummary, null, 2)}
 
 Strict DosageForm Options:
-["Tablet", "Capsule", "Syrup", "Injection", "Ointment", "Spray", "Drops", "Suspension", "Inhaler", "Cosmetics", "Ice Cream"]
+${JSON.stringify(INVOICE_DOSAGE_FORMS)}
 
 Dosage form extraction:
 - Read dosage form from the product name/description and package text, not only a dedicated invoice column.
@@ -525,7 +446,7 @@ Dosage form extraction:
 - Never guess a dosage form when the product text does not support one.
 
 Strict MedicineCategory Options:
-["Analgesics & Antipyretics", "Antibiotics & Antimicrobials", "Anti-infective & Antifungal", "Gastrointestinal & Antacids", "Cardiovascular & Antihypertensive", "Antidiabetic", "Respiratory & Anti-allergic", "Vitamins & Supplements", "Dermatology & Topicals", "CNS & Neurological", "Cosmetics & Personal Care", "FMCG, Food & Dairy"]
+${JSON.stringify(INVOICE_CATEGORIES)}
 
 OUTPUT SCHEMA (STRICT JSON):
 {
@@ -623,187 +544,80 @@ Extract every single line item visible on the invoice. Return ONLY the raw JSON 
       }
 
       // Post-Processing Normalization Pipeline
-      const rawItems = Array.isArray(parsedData.items) ? parsedData.items : [];
+      const rawItems: unknown[] = Array.isArray(parsedData.items) ? parsedData.items : [];
       if (rawItems.length === 0) {
         return res.status(422).json({ error: 'No invoice items were detected. Check the image or enter the invoice details manually.' });
       }
 
-      const dosageForms = ['Tablet', 'Capsule', 'Syrup', 'Injection', 'Ointment', 'Spray', 'Drops', 'Suspension', 'Inhaler', 'Cosmetics', 'Ice Cream'];
-      const categories = [
-        'Analgesics & Antipyretics',
-        'Antibiotics & Antimicrobials',
-        'Anti-infective & Antifungal',
-        'Gastrointestinal & Antacids',
-        'Cardiovascular & Antihypertensive',
-        'Antidiabetic',
-        'Respiratory & Anti-allergic',
-        'Vitamins & Supplements',
-        'Dermatology & Topicals',
-        'CNS & Neurological',
-        'Cosmetics & Personal Care',
-        'FMCG, Food & Dairy',
-      ];
       const lineWarnings: string[] = [];
-      const normalizedItems = rawItems.map((item: any, index: number) => {
-        const medicineName = typeof item?.medicineName === 'string' ? item.medicineName.trim() : '';
-        const extractedDosageForm = dosageForms.find(value =>
-          value.toLowerCase() === String(item?.dosageForm ?? '').trim().toLowerCase()
-        );
-        const productDescription = [
-          medicineName,
-          typeof item?.genericName === 'string' ? item.genericName : '',
-          typeof item?.strength === 'string' ? item.strength : '',
-          typeof item?.packUnit === 'string' ? item.packUnit : '',
-          typeof item?.packing === 'string' ? item.packing : '',
-        ].join(' ');
-        const dosageForm = extractedDosageForm || (
-          /\b(?:spray|aerosol)\b/i.test(productDescription) ? 'Spray' : undefined
-        );
-        const category = categories.find(value =>
-          value.toLowerCase() === String(item?.category ?? '').trim().toLowerCase()
-        );
-        const quantity = Number(item?.quantity);
-        const freeQty = item?.freeQty === undefined || item?.freeQty === null || item?.freeQty === ''
-          ? 0
-          : Number(item.freeQty);
-        const extractedTaxableAmount = Number(item?.taxableAmount);
-        const hasExtractedTaxableAmount = item?.taxableAmount !== null &&
-          item?.taxableAmount !== undefined &&
-          item?.taxableAmount !== '';
-        const rawPurchaseCost = item?.purchaseCost === null || item?.purchaseCost === undefined || item?.purchaseCost === ''
-          ? Number.NaN
-          : Number(item.purchaseCost);
-        const extractedPurchaseCost = Number.isFinite(rawPurchaseCost)
-          ? rawPurchaseCost
-          : hasExtractedTaxableAmount && Number.isFinite(extractedTaxableAmount) && Number.isInteger(quantity) && quantity > 0
-            ? extractedTaxableAmount / quantity
-            : Number.NaN;
-        const extractedTradePrice = Number(item?.tradePrice);
-        const tradePrice = item?.tradePrice !== null &&
-          item?.tradePrice !== undefined &&
-          item?.tradePrice !== '' &&
-          Number.isFinite(extractedTradePrice) &&
-          extractedTradePrice >= 0
-          ? Math.round(extractedTradePrice * 100) / 100
-          : null;
-        const sellingMrp = item?.sellingMrp === null || item?.sellingMrp === undefined || item?.sellingMrp === ''
-          ? 0
-          : Number(item.sellingMrp);
-        const packing = item?.packSize ?? item?.packUnit ?? item?.packing;
-        const parsedPacking = parsePackSize(packing, dosageForm);
-        const expiryDate = normalizeExpiryDate(item?.expiryDate);
-        const gstText = String(item?.gstRate ?? '').trim().replace('%', '');
-        const gstRate = ['NIL', 'EXEMPT', 'NONE', 'ZERO'].includes(gstText.toUpperCase())
-          ? 0
-          : Number(gstText);
-        const invalidFields: string[] = [];
-        if (!medicineName) invalidFields.push('medicine name');
-        if (!item || typeof item.batchNumber !== 'string' || !item.batchNumber.trim()) invalidFields.push('batch number');
-        if (!dosageForm) invalidFields.push('dosage form');
-        if (!category) invalidFields.push('medicine category');
-        if (!Number.isInteger(quantity) || quantity < 1) invalidFields.push('billed quantity');
-        if (!Number.isInteger(freeQty) || freeQty < 0) invalidFields.push('free quantity');
-        if (!Number.isFinite(extractedPurchaseCost) || extractedPurchaseCost < 0) invalidFields.push('purchase/trade cost');
-        if (!Number.isFinite(sellingMrp) || sellingMrp < 0) invalidFields.push('MRP');
-        if (!Number.isInteger(parsedPacking.packSize) || parsedPacking.packSize < 1) invalidFields.push('pack size');
-        if (!expiryDate) invalidFields.push('expiry date');
-        if (![0, 5, 12, 18, 28].includes(gstRate)) invalidFields.push('GST rate');
-        if (invalidFields.length > 0) {
-          throw new Error(
-            `Invoice extraction incomplete: line ${index + 1}${medicineName ? ` (${medicineName})` : ''} needs ${invalidFields.join(', ')}.`
+      const normalizedItems: ParsedInvoiceItem[] = normalizeInvoiceDraftItems(rawItems);
+      normalizedItems.forEach((normalizedItem, index) => {
+        const missingFields = normalizedItem.missingFields || [];
+        for (const warning of normalizedItem.extractionWarnings || []) {
+          lineWarnings.push(`Line ${index + 1}${normalizedItem.medicineName ? ` (${normalizedItem.medicineName})` : ''}: ${warning}`);
+        }
+        if (missingFields.length > 0) {
+          lineWarnings.push(
+            `Line ${index + 1}${normalizedItem.medicineName ? ` (${normalizedItem.medicineName})` : ''} needs review: ${missingFields.join(', ')}.`
           );
         }
-
-        const taxableAmount = hasExtractedTaxableAmount &&
-          Number.isFinite(extractedTaxableAmount) && extractedTaxableAmount >= 0
-          ? Math.round(extractedTaxableAmount * 100) / 100
-          : Math.round(quantity * extractedPurchaseCost * 100) / 100;
-        if (!hasExtractedTaxableAmount) {
-          lineWarnings.push(`The printed taxable amount for ${medicineName} was not read; verify the extracted purchase rate.`);
+        if (normalizedItem.taxableAmount === null) {
+          lineWarnings.push(`The taxable amount for ${normalizedItem.medicineName || `line ${index + 1}`} could not be calculated; verify it against the invoice.`);
         }
-        if (tradePrice === null) {
-          lineWarnings.push(`The printed PTR/trade price for ${medicineName} was not read; verify it against the invoice.`);
+        if (normalizedItem.tradePrice === null) {
+          lineWarnings.push(`The printed PTR/trade price for ${normalizedItem.medicineName || `line ${index + 1}`} was not read; verify it against the invoice.`);
         }
-        if (sellingMrp === 0) {
-          lineWarnings.push(`The printed MRP for ${medicineName} was not read; verify it against the invoice.`);
+        if (normalizedItem.sellingMrp === null) {
+          lineWarnings.push(`The printed MRP for ${normalizedItem.medicineName || `line ${index + 1}`} was not read; verify it against the invoice.`);
         }
-        const purchaseCost = taxableAmount / quantity;
-        const extractedGstAmount = Number(item?.gstAmount);
-        const hasExtractedGstAmount = item?.gstAmount !== null &&
-          item?.gstAmount !== undefined &&
-          item?.gstAmount !== '';
-        const gstAmount = hasExtractedGstAmount &&
-          Number.isFinite(extractedGstAmount) && extractedGstAmount >= 0
-          ? Math.round(extractedGstAmount * 100) / 100
-          : Math.round(taxableAmount * gstRate) / 100;
-        if (!hasExtractedGstAmount) {
-          lineWarnings.push(`The printed GST amount for ${medicineName} was not read; verify the tax calculation.`);
+        if (normalizedItem.gstAmount === null) {
+          lineWarnings.push(`The GST amount for ${normalizedItem.medicineName || `line ${index + 1}`} could not be calculated; verify it against the invoice.`);
         }
-        const { packSize, packUnit } = parsedPacking;
-        const unitMrp = Math.round((sellingMrp / packSize) * 100) / 100;
-        const unitPurchaseCost = Math.round((purchaseCost / packSize) * 100) / 100;
-        const totalBaseUnits = (quantity + freeQty) * packSize;
-        const hsnCode = cleanHsnCode(item.hsnCode);
-        const mfgDate = item.mfgDate ? normalizeExpiryDate(item.mfgDate) : '';
-
-        return {
-          medicineName,
-          genericName: typeof item.genericName === 'string' ? item.genericName.trim() : '',
-          dosageForm,
-          strength: typeof item.strength === 'string' ? item.strength.trim() : '',
-          category,
-          batchNumber: item.batchNumber.trim().toUpperCase(),
-          mfgDate,
-          expiryDate,
-          quantity,
-          freeQty,
-          packSize,
-          packUnit,
-          purchaseCost,
-          tradePrice,
-          sellingMrp,
-          taxableAmount,
-          gstAmount,
-          unitMrp,
-          unitPurchaseCost,
-          totalBaseUnits,
-          gstRate,
-          hsnCode,
-          rackLocation: typeof item.rackLocation === 'string' ? item.rackLocation : '',
-          matchedMedicineId: item.matchedMedicineId || null,
-          matchType: item.matchType || (item.matchedMedicineId ? 'exact' : 'new'),
-          matchReason: typeof item.matchReason === 'string' ? item.matchReason : '',
-          selected: true,
-        };
       });
 
-      // Recalculate invoice totals accurately
-      const { taxableCents, gstCents } = normalizedItems.reduce(
-        (totals: { taxableCents: number; gstCents: number }, item: any) => {
-          const lineTaxableCents = Math.round(item.taxableAmount * 100);
+      const allLineAmountsKnown = normalizedItems.every(item =>
+        typeof item.taxableAmount === 'number' && Number.isFinite(item.taxableAmount) &&
+        typeof item.gstAmount === 'number' && Number.isFinite(item.gstAmount)
+      );
+      const calculatedTotals = normalizedItems.reduce(
+        (totals: { taxableCents: number; gstCents: number }, item) => {
           return {
-            taxableCents: totals.taxableCents + lineTaxableCents,
-            gstCents: totals.gstCents + Math.round(item.gstAmount * 100),
+            taxableCents: totals.taxableCents + (item.taxableAmount == null ? 0 : Math.round(item.taxableAmount * 100)),
+            gstCents: totals.gstCents + (item.gstAmount == null ? 0 : Math.round(item.gstAmount * 100)),
           };
         },
         { taxableCents: 0, gstCents: 0 }
       );
-      const totalTaxable = taxableCents / 100;
-      const totalGst = gstCents / 100;
-      const netAmount = (taxableCents + gstCents) / 100;
+      const readReportedTotal = (value: unknown): number | null => {
+        if (value === null || value === undefined || value === '') return null;
+        const number = Number(value);
+        return Number.isFinite(number) && number >= 0 ? number : null;
+      };
+      const reportedTotalTaxable = readReportedTotal(parsedData.totalTaxable);
+      const reportedTotalGst = readReportedTotal(parsedData.totalGst);
+      const reportedNetAmount = readReportedTotal(parsedData.netAmount);
+      const totalTaxable = allLineAmountsKnown
+        ? calculatedTotals.taxableCents / 100
+        : reportedTotalTaxable;
+      const totalGst = allLineAmountsKnown
+        ? calculatedTotals.gstCents / 100
+        : reportedTotalGst;
+      const netAmount = allLineAmountsKnown
+        ? (calculatedTotals.taxableCents + calculatedTotals.gstCents) / 100
+        : reportedNetAmount;
       const validationWarnings: string[] = [...lineWarnings];
-      const reportedTotals = [
-        ['taxable', parsedData.totalTaxable === null || parsedData.totalTaxable === undefined || parsedData.totalTaxable === ''
-          ? Number.NaN : Number(parsedData.totalTaxable), totalTaxable],
-        ['GST', parsedData.totalGst === null || parsedData.totalGst === undefined || parsedData.totalGst === ''
-          ? Number.NaN : Number(parsedData.totalGst), totalGst],
-        ['net payable', parsedData.netAmount === null || parsedData.netAmount === undefined || parsedData.netAmount === ''
-          ? Number.NaN : Number(parsedData.netAmount), netAmount],
+      if (!allLineAmountsKnown) {
+        validationWarnings.push('At least one line amount is incomplete. Invoice totals are shown only when they were read from the invoice.');
+      }
+      const calculatedReportedTotals = [
+        ['taxable', reportedTotalTaxable, calculatedTotals.taxableCents / 100],
+        ['GST', reportedTotalGst, calculatedTotals.gstCents / 100],
+        ['net payable', reportedNetAmount, (calculatedTotals.taxableCents + calculatedTotals.gstCents) / 100],
       ] as const;
-      for (const [label, reported, calculated] of reportedTotals) {
-        if (!Number.isFinite(reported) || reported < 0) {
+      for (const [label, reported, calculated] of calculatedReportedTotals) {
+        if (reported === null) {
           validationWarnings.push(`The invoice ${label} total could not be read; verify it against the original.`);
-        } else if (Math.abs(reported - calculated) > 0.02) {
+        } else if (allLineAmountsKnown && Math.abs(reported - calculated) > 0.02) {
           validationWarnings.push(
             `Printed ${label} total (₹${reported.toFixed(2)}) differs from the sum of extracted line items (₹${calculated.toFixed(2)}). Check the pages and correct the entries before saving.`
           );

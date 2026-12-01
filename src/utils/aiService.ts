@@ -9,6 +9,7 @@ import {
 import { StorageService } from './storage';
 import { sound } from './sound';
 import { auth } from '../firebase/config';
+import { assertInvoiceItemsReadyForImport } from './invoiceDraft';
 
 async function getAIRequestHeaders(): Promise<Record<string, string>> {
   const user = auth.currentUser;
@@ -148,6 +149,7 @@ export class AIService {
       if (!Array.isArray(parsedInvoice.items) || parsedInvoice.items.length === 0) {
         throw new Error('The invoice has no line items to add.');
       }
+      assertInvoiceItemsReadyForImport(parsedInvoice.items);
 
       const suppliers = StorageService.getSuppliers();
       const supName = parsedInvoice.supplier.firmName.trim();
@@ -189,11 +191,11 @@ export class AIService {
           ? extractedTradePrice
           : null;
         const sellingMrp = Number(item.sellingMrp);
-        const extractedTaxableAmount = Number(item.taxableAmount);
+        const extractedTaxableAmount = item.taxableAmount == null ? Number.NaN : Number(item.taxableAmount);
         const taxableAmount = Number.isFinite(extractedTaxableAmount) && extractedTaxableAmount >= 0
           ? Math.round(extractedTaxableAmount * 100) / 100
           : Math.round(quantity * purchaseCost * 100) / 100;
-        const extractedGstAmount = Number(item.gstAmount);
+        const extractedGstAmount = item.gstAmount == null ? Number.NaN : Number(item.gstAmount);
         const gstAmount = Number.isFinite(extractedGstAmount) && extractedGstAmount >= 0
           ? Math.round(extractedGstAmount * 100) / 100
           : Math.round(taxableAmount * Number(item.gstRate)) / 100;
@@ -208,7 +210,13 @@ export class AIService {
         if (!Number.isFinite(sellingMrp) || sellingMrp < 0) invalidFields.push('MRP');
         if (!Number.isFinite(taxableAmount) || taxableAmount < 0) invalidFields.push('taxable amount');
         if (!Number.isFinite(gstAmount) || gstAmount < 0) invalidFields.push('GST amount');
-        if (!Number.isFinite(Number(item.gstRate))) invalidFields.push('GST rate');
+        if (
+          typeof item.gstRate !== 'number' ||
+          !Number.isFinite(item.gstRate) ||
+          ![0, 5, 12, 18, 28].includes(item.gstRate)
+        ) {
+          invalidFields.push('GST rate');
+        }
         if (
           invalidFields.length > 0
         ) {
@@ -256,9 +264,9 @@ export class AIService {
         receivedDate: new Date().toISOString().split('T')[0],
         billImageUrl: parsedInvoice.rawImage,
         items: inwardItems,
-        taxableTotal: parsedInvoice.totalTaxable || 0,
-        gstTotal: parsedInvoice.totalGst || 0,
-        netBillAmount: parsedInvoice.netAmount || 0,
+        taxableTotal: parsedInvoice.totalTaxable ?? inwardItems.reduce((total, item) => total + item.taxableAmount, 0),
+        gstTotal: parsedInvoice.totalGst ?? inwardItems.reduce((total, item) => total + item.gstAmount, 0),
+        netBillAmount: parsedInvoice.netAmount ?? inwardItems.reduce((total, item) => total + item.taxableAmount + item.gstAmount, 0),
         paymentStatus,
       };
       if (isNewSupplier) StorageService.addSupplier(supplier);

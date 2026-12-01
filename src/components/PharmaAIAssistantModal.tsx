@@ -46,37 +46,54 @@ import {
 import { AIService } from '../utils/aiService';
 import { StorageService } from '../utils/storage';
 import { sound } from '../utils/sound';
+import { getInvoiceItemMissingFields, INVOICE_CATEGORIES, INVOICE_DOSAGE_FORMS } from '../utils/invoiceDraft';
 
 const getInvoiceLineAmounts = (item: ParsedInvoiceItem) => {
-  const quantity = Number(item.quantity) || 0;
-  const purchaseCost = Number(item.purchaseCost) || 0;
-  const gstRate = Number(item.gstRate) || 0;
-  const taxableCents = Number.isFinite(item.taxableAmount)
-    ? Math.round(Number(item.taxableAmount) * 100)
-    : Math.round(quantity * purchaseCost * 100);
-  const gstCents = Number.isFinite(item.gstAmount)
-    ? Math.round(Number(item.gstAmount) * 100)
-    : Math.round(taxableCents * gstRate / 100);
+  const quantity = item.quantity;
+  const purchaseCost = item.purchaseCost;
+  const gstRate = item.gstRate;
+  const canCalculateTaxable = typeof quantity === 'number' && quantity > 0 &&
+    typeof purchaseCost === 'number' && Number.isFinite(purchaseCost);
+  const taxableCents = typeof item.taxableAmount === 'number' && Number.isFinite(item.taxableAmount)
+    ? Math.round(item.taxableAmount * 100)
+    : canCalculateTaxable
+      ? Math.round(quantity * purchaseCost * 100)
+      : null;
+  const gstCents = typeof item.gstAmount === 'number' && Number.isFinite(item.gstAmount)
+    ? Math.round(item.gstAmount * 100)
+    : taxableCents !== null && typeof gstRate === 'number' && Number.isFinite(gstRate)
+      ? Math.round(taxableCents * gstRate / 100)
+      : null;
   return { taxableCents, gstCents };
 };
 
 const calculateInvoiceTotals = (items: readonly ParsedInvoiceItem[]) => {
-  const { taxableCents, gstCents } = items.reduce(
+  const totals = items.reduce(
     (totals, item) => {
       if (item.selected === false) return totals;
       const lineAmounts = getInvoiceLineAmounts(item);
+      if (lineAmounts.taxableCents === null || lineAmounts.gstCents === null) {
+        return { ...totals, complete: false };
+      }
       return {
         taxableCents: totals.taxableCents + lineAmounts.taxableCents,
         gstCents: totals.gstCents + lineAmounts.gstCents,
+        complete: totals.complete,
       };
     },
-    { taxableCents: 0, gstCents: 0 }
+    { taxableCents: 0, gstCents: 0, complete: true }
   );
   return {
-    totalTaxable: taxableCents / 100,
-    totalGst: gstCents / 100,
-    netAmount: (taxableCents + gstCents) / 100,
+    totalTaxable: totals.complete ? totals.taxableCents / 100 : null,
+    totalGst: totals.complete ? totals.gstCents / 100 : null,
+    netAmount: totals.complete ? (totals.taxableCents + totals.gstCents) / 100 : null,
   };
+};
+
+const isValidInvoiceDate = (value: string) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 };
 
 interface PharmaAIAssistantModalProps {
@@ -159,6 +176,15 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
   const [isApplyingInvoice, setIsApplyingInvoice] = useState<boolean>(false);
   const [invoicePaymentStatus, setInvoicePaymentStatus] = useState<PurchaseInward['paymentStatus'] | ''>('');
   const [invoiceReviewed, setInvoiceReviewed] = useState(false);
+  const selectedInvoiceItems = parsedInvoice?.items.filter(item => item.selected !== false) || [];
+  const incompleteSelectedInvoiceItems = selectedInvoiceItems.filter(
+    item => getInvoiceItemMissingFields(item).length > 0
+  );
+  const supplierNeedsReview = Boolean(parsedInvoice && (
+    !parsedInvoice.supplier.firmName.trim() ||
+    !parsedInvoice.supplier.invoiceNo.trim() ||
+    !isValidInvoiceDate(parsedInvoice.supplier.invoiceDate)
+  ));
 
   // Quick Adjuster Workspace State
   const [adjusterSearch, setAdjusterSearch] = useState<string>('');
@@ -456,6 +482,10 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
       alert('Please select at least one medicine item to add.');
       return;
     }
+    if (selectedItems.some(item => getInvoiceItemMissingFields(item).length > 0)) {
+      alert('Complete the highlighted required fields before importing selected items.');
+      return;
+    }
 
     setIsApplyingInvoice(true);
 
@@ -512,17 +542,40 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
     const updatedItems = [...parsedInvoice.items];
     const updatedItem = { ...updatedItems[index], [field]: value };
     if (field === 'sellingMrp') {
-      updatedItem.unitMrp = Math.round((Number(value || 0) / Number(updatedItem.packSize || 1)) * 100) / 100;
+      updatedItem.unitMrp = typeof value === 'number' && typeof updatedItem.packSize === 'number' && updatedItem.packSize > 0
+        ? Math.round((value / updatedItem.packSize) * 100) / 100
+        : null;
     } else if (field === 'quantity' || field === 'purchaseCost') {
-      updatedItem.taxableAmount = Math.round(Number(updatedItem.quantity || 0) * Number(updatedItem.purchaseCost || 0) * 100) / 100;
-      updatedItem.gstAmount = Math.round(updatedItem.taxableAmount * Number(updatedItem.gstRate || 0)) / 100;
+      if (
+        typeof updatedItem.quantity === 'number' && updatedItem.quantity > 0 &&
+        typeof updatedItem.purchaseCost === 'number' && Number.isFinite(updatedItem.purchaseCost)
+      ) {
+        updatedItem.taxableAmount = Math.round(updatedItem.quantity * updatedItem.purchaseCost * 100) / 100;
+        updatedItem.gstAmount = typeof updatedItem.gstRate === 'number'
+          ? Math.round(updatedItem.taxableAmount * updatedItem.gstRate) / 100
+          : null;
+      }
     } else if (field === 'gstRate') {
-      const taxableAmount = Number.isFinite(updatedItem.taxableAmount)
-        ? Number(updatedItem.taxableAmount)
-        : Math.round(Number(updatedItem.quantity || 0) * Number(updatedItem.purchaseCost || 0) * 100) / 100;
-      updatedItem.taxableAmount = taxableAmount;
-      updatedItem.gstAmount = Math.round(taxableAmount * Number(updatedItem.gstRate || 0)) / 100;
+      const lineAmounts = getInvoiceLineAmounts(updatedItem);
+      updatedItem.gstAmount = lineAmounts.taxableCents !== null && typeof updatedItem.gstRate === 'number'
+        ? Math.round(lineAmounts.taxableCents * updatedItem.gstRate / 100) / 100
+        : null;
+    } else if (field === 'packSize') {
+      const packSize = typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+      updatedItem.unitMrp = packSize !== null && typeof updatedItem.sellingMrp === 'number'
+        ? Math.round((updatedItem.sellingMrp / packSize) * 100) / 100
+        : null;
+      updatedItem.unitPurchaseCost = packSize !== null && typeof updatedItem.purchaseCost === 'number'
+        ? Math.round((updatedItem.purchaseCost / packSize) * 100) / 100
+        : null;
     }
+    updatedItem.totalBaseUnits = typeof updatedItem.quantity === 'number' &&
+      typeof updatedItem.freeQty === 'number' &&
+      typeof updatedItem.packSize === 'number' &&
+      Number.isInteger(updatedItem.packSize) && updatedItem.packSize > 0
+      ? (updatedItem.quantity + updatedItem.freeQty) * updatedItem.packSize
+      : null;
+    updatedItem.missingFields = getInvoiceItemMissingFields(updatedItem);
     updatedItems[index] = updatedItem;
 
     // Recompute totals
@@ -531,6 +584,7 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
       items: updatedItems,
       ...calculateInvoiceTotals(updatedItems),
     });
+    setInvoiceReviewed(false);
   };
 
   const handleRemoveInvoiceItem = (index: number) => {
@@ -1207,9 +1261,20 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                   <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs grid grid-cols-2 sm:grid-cols-5 gap-3">
                     <div>
                       <span className="text-[10px] font-bold text-slate-400 uppercase">Distributor / Supplier</span>
-                      <p className="text-xs font-bold text-slate-900 truncate">
-                        {parsedInvoice.supplier.firmName || 'Pharma Distributor'}
-                      </p>
+                      <input
+                        type="text"
+                        aria-label="Supplier name"
+                        value={parsedInvoice.supplier.firmName}
+                        onChange={event => {
+                          setParsedInvoice({
+                            ...parsedInvoice,
+                            supplier: { ...parsedInvoice.supplier, firmName: event.target.value },
+                          });
+                          setInvoiceReviewed(false);
+                        }}
+                        placeholder="Enter supplier name"
+                        className={`w-full text-xs font-bold border rounded px-1.5 py-1 ${parsedInvoice.supplier.firmName.trim() ? 'border-slate-200 text-slate-900' : 'border-red-400 bg-red-50 text-red-900'}`}
+                      />
                       <span className="text-[10px] text-slate-500 font-mono">
                         GSTIN: {parsedInvoice.supplier.gstin || 'Not detected'}
                       </span>
@@ -1217,16 +1282,41 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
 
                     <div>
                       <span className="text-[10px] font-bold text-slate-400 uppercase">Invoice No & Date</span>
-                      <p className="text-xs font-bold text-slate-900 font-mono">
-                        #{parsedInvoice.supplier.invoiceNo || 'INV-001'}
-                      </p>
-                      <span className="text-[10px] text-slate-500">{parsedInvoice.supplier.invoiceDate}</span>
+                      <input
+                        type="text"
+                        aria-label="Invoice number"
+                        value={parsedInvoice.supplier.invoiceNo}
+                        onChange={event => {
+                          setParsedInvoice({
+                            ...parsedInvoice,
+                            supplier: { ...parsedInvoice.supplier, invoiceNo: event.target.value },
+                          });
+                          setInvoiceReviewed(false);
+                        }}
+                        placeholder="Enter invoice number"
+                        className={`w-full text-xs font-bold font-mono border rounded px-1.5 py-1 ${parsedInvoice.supplier.invoiceNo.trim() ? 'border-slate-200 text-slate-900' : 'border-red-400 bg-red-50 text-red-900'}`}
+                      />
+                      <input
+                        type="date"
+                        aria-label="Invoice date"
+                        value={parsedInvoice.supplier.invoiceDate}
+                        onChange={event => {
+                          setParsedInvoice({
+                            ...parsedInvoice,
+                            supplier: { ...parsedInvoice.supplier, invoiceDate: event.target.value },
+                          });
+                          setInvoiceReviewed(false);
+                        }}
+                        className={`mt-1 w-full text-[10px] border rounded px-1.5 py-1 ${isValidInvoiceDate(parsedInvoice.supplier.invoiceDate) ? 'border-slate-200 text-slate-600' : 'border-red-400 bg-red-50 text-red-900'}`}
+                      />
                     </div>
 
                     <div>
                       <span className="text-[10px] font-bold text-slate-400 uppercase">Medicines / Base Units</span>
                       <p className="text-xs font-bold text-emerald-700">
-                        {parsedInvoice.items.length} Items ({parsedInvoice.items.reduce((s, it) => s + (it.totalBaseUnits || (it.quantity * (it.packSize || 10))), 0)} Units)
+                        {parsedInvoice.items.length} Items ({parsedInvoice.items.every(item => typeof item.totalBaseUnits === 'number')
+                          ? parsedInvoice.items.reduce((total, item) => total + Number(item.totalBaseUnits), 0)
+                          : 'Needs review'} Units)
                       </p>
                       <span className="text-[10px] text-slate-500">
                         {parsedInvoice.items.filter(i => i.matchType === 'exact').length} matched catalog • {parsedInvoice.items.filter(i => i.matchType !== 'exact').length} new
@@ -1236,9 +1326,11 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                     <div>
                       <span className="text-[10px] font-bold text-slate-400 uppercase">Net Payable</span>
                       <p className="text-sm font-black text-slate-900 font-mono">
-                        ₹{parsedInvoice.netAmount.toFixed(2)}
+                        {parsedInvoice.netAmount === null ? 'Needs review' : `₹${parsedInvoice.netAmount.toFixed(2)}`}
                       </p>
-                      <span className="text-[10px] text-slate-500 font-mono">Taxable: ₹{parsedInvoice.totalTaxable.toFixed(2)}</span>
+                      <span className="text-[10px] text-slate-500 font-mono">
+                        Taxable: {parsedInvoice.totalTaxable === null ? 'Needs review' : `₹${parsedInvoice.totalTaxable.toFixed(2)}`}
+                      </span>
                     </div>
 
                     <div className="flex flex-col justify-center items-start sm:items-end">
@@ -1296,10 +1388,23 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
 
                   {parsedInvoice.validationWarnings && parsedInvoice.validationWarnings.length > 0 && (
                     <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-xl p-3 space-y-1">
-                      <p className="text-xs font-bold">Invoice totals need checking</p>
+                      <p className="text-xs font-bold">Invoice extraction notes</p>
                       {parsedInvoice.validationWarnings.map((warning, index) => (
                         <p key={index} className="text-xs">{warning}</p>
                       ))}
+                    </div>
+                  )}
+                  {(supplierNeedsReview || incompleteSelectedInvoiceItems.length > 0) && (
+                    <div className="bg-red-50 border border-red-300 text-red-900 rounded-xl p-3 space-y-1" role="alert">
+                      <p className="text-xs font-bold">Complete highlighted fields before importing</p>
+                      {supplierNeedsReview && (
+                        <p className="text-xs">Enter the supplier name, invoice number, and valid invoice date.</p>
+                      )}
+                      {incompleteSelectedInvoiceItems.length > 0 && (
+                        <p className="text-xs">
+                          {incompleteSelectedInvoiceItems.length} selected line item{incompleteSelectedInvoiceItems.length === 1 ? '' : 's'} need required fields verified or entered.
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -1346,10 +1451,12 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                         </span>
                         <button
                           type="button"
-                          disabled={isApplyingInvoice || !invoicePaymentStatus || !invoiceReviewed || parsedInvoice.items.filter(i => i.selected !== false).length === 0}
+                          disabled={isApplyingInvoice || !invoicePaymentStatus || !invoiceReviewed || selectedInvoiceItems.length === 0 || supplierNeedsReview || incompleteSelectedInvoiceItems.length > 0}
                           onClick={handleApplyInvoiceToInventory}
                           className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs shadow-xs flex items-center gap-1.5 cursor-pointer transition-transform active:scale-95"
-                          title="Auto-Fill selected items into inventory immediately"
+                          title={incompleteSelectedInvoiceItems.length > 0 || supplierNeedsReview
+                            ? 'Complete highlighted required fields before importing'
+                            : 'Auto-Fill selected items into inventory immediately'}
                         >
                           {isApplyingInvoice ? (
                             <>
@@ -1388,10 +1495,14 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                         <tbody className="divide-y divide-slate-100">
                           {parsedInvoice.items.map((item, idx) => {
                             const isSelected = item.selected !== false;
-                            const packSize = item.packSize || 10;
-                            const freeQty = item.freeQty || 0;
-                            const totalBaseUnits = (item.quantity + freeQty) * packSize;
-                            const unitMrp = item.unitMrp || Math.round((item.sellingMrp / packSize) * 100) / 100;
+                            const missingFields = getInvoiceItemMissingFields(item);
+                            const packSize = item.packSize ?? null;
+                            const freeQty = item.freeQty ?? null;
+                            const totalBaseUnits = item.totalBaseUnits ?? null;
+                            const unitMrp = item.unitMrp ??
+                              (typeof item.sellingMrp === 'number' && typeof packSize === 'number' && packSize > 0
+                                ? Math.round((item.sellingMrp / packSize) * 100) / 100
+                                : null);
                             const lineAmounts = getInvoiceLineAmounts(item);
 
                             return (
@@ -1429,12 +1540,37 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                                   <div className="text-[10px] text-slate-500 truncate px-1">
                                     {item.genericName} • {item.dosageForm} ({item.strength})
                                   </div>
+                                  <div className="mt-1 grid grid-cols-1 gap-1">
+                                    <select
+                                      aria-label={`Dosage form for ${item.medicineName || `line ${idx + 1}`}`}
+                                      value={item.dosageForm ?? ''}
+                                      onChange={event => handleItemFieldChange(idx, 'dosageForm', event.target.value || null)}
+                                      className={`w-full rounded border px-1 py-0.5 text-[10px] ${item.dosageForm ? 'border-slate-200 bg-white' : 'border-red-400 bg-red-50'}`}
+                                    >
+                                      <option value="">Select dosage form</option>
+                                      {INVOICE_DOSAGE_FORMS.map(form => <option key={form} value={form}>{form}</option>)}
+                                    </select>
+                                    <select
+                                      aria-label={`Medicine category for ${item.medicineName || `line ${idx + 1}`}`}
+                                      value={item.category ?? ''}
+                                      onChange={event => handleItemFieldChange(idx, 'category', event.target.value || null)}
+                                      className={`w-full rounded border px-1 py-0.5 text-[10px] ${item.category ? 'border-slate-200 bg-white' : 'border-red-400 bg-red-50'}`}
+                                    >
+                                      <option value="">Select medicine category</option>
+                                      {INVOICE_CATEGORIES.map(category => <option key={category} value={category}>{category}</option>)}
+                                    </select>
+                                  </div>
+                                  {missingFields.length > 0 && (
+                                    <p className="mt-1 text-[10px] font-semibold text-red-700">
+                                      Needs correction: {missingFields.join(', ')}
+                                    </p>
+                                  )}
                                 </td>
 
                                 <td className="py-2 px-2">
                                   <input
                                     type="text"
-                                    value={item.hsnCode || '30049099'}
+                                    value={item.hsnCode}
                                     onChange={(e) => handleItemFieldChange(idx, 'hsnCode', e.target.value)}
                                     className="font-mono text-slate-800 border border-slate-200 rounded px-1.5 py-0.5 w-20 text-[11px] font-bold text-center focus:border-teal-500"
                                     placeholder="30049099"
@@ -1446,7 +1582,8 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                                     type="text"
                                     value={item.batchNumber}
                                     onChange={(e) => handleItemFieldChange(idx, 'batchNumber', e.target.value.toUpperCase())}
-                                    className="font-mono text-slate-800 border border-slate-200 rounded px-1.5 py-0.5 w-22 text-xs font-bold uppercase focus:border-teal-500"
+                                    placeholder="Enter batch"
+                                    className={`font-mono rounded px-1.5 py-0.5 w-22 text-xs font-bold uppercase focus:border-teal-500 ${item.batchNumber.trim() ? 'text-slate-800 border border-slate-200' : 'text-red-900 border border-red-400 bg-red-50'}`}
                                   />
                                 </td>
 
@@ -1456,7 +1593,7 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                                     value={item.expiryDate}
                                     onChange={(e) => handleItemFieldChange(idx, 'expiryDate', e.target.value)}
                                     placeholder="YYYY-MM"
-                                    className="font-mono text-slate-800 border border-slate-200 rounded px-1.5 py-0.5 w-20 text-xs text-center focus:border-teal-500"
+                                    className={`font-mono rounded px-1.5 py-0.5 w-20 text-xs text-center focus:border-teal-500 ${/^\d{4}-(0[1-9]|1[0-2])$/.test(item.expiryDate) ? 'text-slate-800 border border-slate-200' : 'text-red-900 border border-red-400 bg-red-50'}`}
                                   />
                                 </td>
 
@@ -1465,16 +1602,12 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                                     <input
                                       type="number"
                                       min="1"
-                                      value={packSize}
+                                      value={packSize ?? ''}
                                       onChange={(e) => {
-                                        const p = Math.max(1, parseInt(e.target.value, 10) || 1);
-                                        const newUnitMrp = Math.round((item.sellingMrp / p) * 100) / 100;
-                                        const newTotalUnits = (item.quantity + freeQty) * p;
+                                        const p = e.target.value === '' ? null : Number(e.target.value);
                                         handleItemFieldChange(idx, 'packSize', p);
-                                        handleItemFieldChange(idx, 'unitMrp', newUnitMrp);
-                                        handleItemFieldChange(idx, 'totalBaseUnits', newTotalUnits);
                                       }}
-                                      className="font-mono text-slate-800 border border-slate-200 rounded px-1 py-0.5 w-12 text-center text-xs font-semibold"
+                                      className={`font-mono rounded px-1 py-0.5 w-12 text-center text-xs font-semibold ${typeof packSize === 'number' && Number.isInteger(packSize) && packSize > 0 ? 'text-slate-800 border border-slate-200' : 'text-red-900 border border-red-400 bg-red-50'}`}
                                     />
                                     <span className="text-[10px] text-slate-400">units</span>
                                   </div>
@@ -1485,39 +1618,31 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                                     <input
                                       type="number"
                                       min="1"
-                                      value={item.quantity}
+                                      value={item.quantity ?? ''}
                                       onChange={(e) => {
-                                        const q = Math.max(1, parseInt(e.target.value, 10) || 1);
-                                        const newTotalUnits = (q + freeQty) * packSize;
+                                        const q = e.target.value === '' ? null : Number(e.target.value);
                                         handleItemFieldChange(idx, 'quantity', q);
-                                        handleItemFieldChange(idx, 'totalBaseUnits', newTotalUnits);
                                       }}
-                                      className="text-slate-900 font-bold border border-slate-200 rounded px-1 py-0.5 w-12 text-xs text-center"
+                                      className={`font-bold rounded px-1 py-0.5 w-12 text-xs text-center ${typeof item.quantity === 'number' && Number.isInteger(item.quantity) && item.quantity >= 1 ? 'text-slate-900 border border-slate-200' : 'text-red-900 border border-red-400 bg-red-50'}`}
                                       title="Billed Packs"
                                     />
-                                    {freeQty > 0 ? (
-                                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1 py-0.5 rounded border border-emerald-200" title="Free Scheme Packs">
-                                        +{freeQty}
-                                      </span>
-                                    ) : (
-                                      <input
-                                        type="number"
-                                        min="0"
-                                        placeholder="+0"
-                                        value={freeQty || ''}
-                                        onChange={(e) => {
-                                          const f = Math.max(0, parseInt(e.target.value, 10) || 0);
-                                          const newTotalUnits = (item.quantity + f) * packSize;
-                                          handleItemFieldChange(idx, 'freeQty', f);
-                                          handleItemFieldChange(idx, 'totalBaseUnits', newTotalUnits);
-                                        }}
-                                        className="text-slate-500 border border-dashed border-slate-300 rounded px-1 py-0.5 w-10 text-[10px] text-center"
-                                        title="Bonus / Free Scheme Qty"
-                                      />
-                                    )}
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="1"
+                                      placeholder="Free"
+                                      value={freeQty ?? ''}
+                                      onChange={event => handleItemFieldChange(
+                                        idx,
+                                        'freeQty',
+                                        event.target.value === '' ? null : Number(event.target.value)
+                                      )}
+                                      className={`rounded px-1 py-0.5 w-12 text-[10px] text-center ${typeof freeQty === 'number' && Number.isInteger(freeQty) && freeQty >= 0 ? 'text-slate-500 border border-dashed border-slate-300' : 'text-red-900 border border-red-400 bg-red-50'}`}
+                                      title="Enter the printed free/scheme quantity; enter 0 only after verifying none was supplied."
+                                    />
                                   </div>
                                   <div className="text-[9px] text-slate-400 font-mono">
-                                    ={totalBaseUnits} total
+                                    ={totalBaseUnits === null ? '—' : totalBaseUnits} total
                                   </div>
                                 </td>
 
@@ -1527,9 +1652,9 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                                     <input
                                       type="number"
                                       step="0.0001"
-                                      value={item.purchaseCost}
-                                      onChange={(e) => handleItemFieldChange(idx, 'purchaseCost', parseFloat(e.target.value) || 0)}
-                                      className="text-slate-800 border border-slate-200 rounded px-1 py-0.5 w-16 text-xs text-right font-mono"
+                                      value={item.purchaseCost ?? ''}
+                                      onChange={(e) => handleItemFieldChange(idx, 'purchaseCost', e.target.value === '' ? null : Number(e.target.value))}
+                                      className={`rounded px-1 py-0.5 w-16 text-xs text-right font-mono ${item.purchaseCost === null ? 'border border-red-400 bg-red-50 text-red-900' : 'border border-slate-200 text-slate-800'}`}
                                     />
                                   </div>
                                 </td>
@@ -1540,26 +1665,27 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                                     <input
                                       type="number"
                                       step="0.01"
-                                      value={item.sellingMrp}
-                                      onChange={(e) => handleItemFieldChange(idx, 'sellingMrp', parseFloat(e.target.value) || 0)}
-                                      className="text-emerald-700 font-bold border border-slate-200 rounded px-1 py-0.5 w-16 text-xs text-right font-mono"
+                                      value={item.sellingMrp ?? ''}
+                                      onChange={(e) => handleItemFieldChange(idx, 'sellingMrp', e.target.value === '' ? null : Number(e.target.value))}
+                                      className={`font-bold rounded px-1 py-0.5 w-16 text-xs text-right font-mono ${item.sellingMrp === null ? 'border border-red-400 bg-red-50 text-red-900' : 'border border-slate-200 text-emerald-700'}`}
                                     />
                                   </div>
                                 </td>
 
                                 <td className="py-2 px-2 text-right font-mono">
                                   <span className="text-xs font-bold text-teal-700" title="Loose Tablet Selling Price">
-                                    ₹{unitMrp.toFixed(2)}
+                                    {unitMrp === null ? '—' : `₹${unitMrp.toFixed(2)}`}
                                   </span>
                                   <span className="text-[9px] text-slate-400 block">/tab</span>
                                 </td>
 
                                 <td className="py-2 px-2 text-center">
                                   <select
-                                    value={item.gstRate !== undefined ? item.gstRate : 12}
-                                    onChange={(e) => handleItemFieldChange(idx, 'gstRate', Number(e.target.value))}
-                                    className="border border-slate-200 rounded px-1.5 py-0.5 text-xs text-slate-700 bg-white font-medium focus:border-teal-500 focus:outline-none cursor-pointer"
+                                    value={item.gstRate ?? ''}
+                                    onChange={(e) => handleItemFieldChange(idx, 'gstRate', e.target.value === '' ? null : Number(e.target.value))}
+                                    className={`rounded px-1.5 py-0.5 text-xs font-medium focus:border-teal-500 focus:outline-none cursor-pointer ${item.gstRate === null ? 'border border-red-400 bg-red-50 text-red-900' : 'border border-slate-200 text-slate-700 bg-white'}`}
                                   >
+                                    <option value="">Select</option>
                                     <option value={0}>0%</option>
                                     <option value={5}>5%</option>
                                     <option value={12}>12%</option>
@@ -1569,7 +1695,9 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                                 </td>
 
                                 <td className="py-2 px-2.5 text-right font-mono font-bold text-slate-900">
-                                  ₹{((lineAmounts.taxableCents + lineAmounts.gstCents) / 100).toFixed(2)}
+                                  {lineAmounts.taxableCents === null || lineAmounts.gstCents === null
+                                    ? '—'
+                                    : `₹${((lineAmounts.taxableCents + lineAmounts.gstCents) / 100).toFixed(2)}`}
                                 </td>
 
                                 <td className="py-2 px-2 text-center">
@@ -1593,7 +1721,12 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
                       <div className="text-xs text-slate-700">
                         <span>Items to Import: <strong className="text-slate-900 font-bold">{parsedInvoice.items.filter(i => i.selected !== false).length} of {parsedInvoice.items.length}</strong></span>
                         <span className="mx-2 text-slate-300">•</span>
-                        <span>Total Payable: <strong className="text-slate-900 font-mono font-bold">₹{parsedInvoice.netAmount.toFixed(2)}</strong> (incl. ₹{parsedInvoice.totalGst.toFixed(2)} GST)</span>
+                        <span>
+                          Total Payable: <strong className="text-slate-900 font-mono font-bold">
+                            {parsedInvoice.netAmount === null ? 'Needs review' : `₹${parsedInvoice.netAmount.toFixed(2)}`}
+                          </strong>
+                          {parsedInvoice.totalGst === null ? ' (GST needs review)' : ` (incl. ₹${parsedInvoice.totalGst.toFixed(2)} GST)`}
+                        </span>
                         <label className="mt-2 flex items-start gap-2 text-[11px] leading-4 text-slate-600 cursor-pointer">
                           <input
                             type="checkbox"
@@ -1621,7 +1754,7 @@ export const PharmaAIAssistantModal: React.FC<PharmaAIAssistantModalProps> = ({
 
                         <button
                           type="button"
-                          disabled={isApplyingInvoice || !invoicePaymentStatus || !invoiceReviewed || parsedInvoice.items.filter(i => i.selected !== false).length === 0}
+                          disabled={isApplyingInvoice || !invoicePaymentStatus || !invoiceReviewed || selectedInvoiceItems.length === 0 || supplierNeedsReview || incompleteSelectedInvoiceItems.length > 0}
                           onClick={handleApplyInvoiceToInventory}
                           className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 hover:from-emerald-700 hover:to-teal-800 disabled:opacity-50 text-white text-xs font-bold shadow-md flex items-center gap-2 cursor-pointer transition-transform active:scale-95"
                         >

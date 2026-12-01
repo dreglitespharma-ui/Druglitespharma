@@ -8,7 +8,7 @@
     "start": "tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "test:invoice-ai": "tsx --test src/utils/geminiInvoiceModels.test.ts src/utils/openRouterInvoice.test.ts",
+    "test:invoice-ai": "tsx --test src/utils/geminiInvoiceModels.test.ts src/utils/openRouterInvoice.test.ts src/utils/invoiceDraft.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

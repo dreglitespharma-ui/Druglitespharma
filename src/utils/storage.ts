@@ -764,7 +764,9 @@ export class StorageService {
         item.purchaseCost < 0 ||
         !Number.isFinite(item.sellingMrp) ||
         item.sellingMrp < 0 ||
-        ![0, 5, 12, 18, 28].includes(Number(item.gstRate))
+        typeof item.gstRate !== 'number' ||
+        !Number.isFinite(item.gstRate) ||
+        ![0, 5, 12, 18, 28].includes(item.gstRate)
       ) {
         throw new Error(`Verify the item name, batch, expiry, pack, quantity, price, and tax values for ${item.medicineName || 'this invoice item'}.`);
       }

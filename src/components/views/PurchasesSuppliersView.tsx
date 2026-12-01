@@ -20,6 +20,7 @@ import {
 import { Supplier, PurchaseInward, InwardItem, DosageForm, MedicineCategory, Medicine } from '../../types/pharmacy';
 import { sound } from '../../utils/sound';
 import { AIService } from '../../utils/aiService';
+import { INVOICE_CATEGORIES, INVOICE_DOSAGE_FORMS } from '../../utils/invoiceDraft';
 
 interface PurchasesSuppliersViewProps {
   suppliers: Supplier[];
@@ -29,6 +30,54 @@ interface PurchasesSuppliersViewProps {
   onAddPurchaseInward: (inward: PurchaseInward) => void;
   onDeleteAllPurchaseInvoices: () => Promise<void>;
   onOpenAIInvoiceScanner?: (initialImage?: string) => void;
+}
+
+type InwardItemDraft = Omit<
+  InwardItem,
+  'dosageForm' | 'category' | 'quantity' | 'freeQty' | 'packSize' | 'unitMrp' |
+  'totalBaseUnits' | 'purchaseCost' | 'sellingMrp' | 'gstRate'
+> & {
+  dosageForm: DosageForm | null;
+  category: MedicineCategory | null;
+  quantity: number | null;
+  freeQty: number | null;
+  packSize: number | null;
+  unitMrp: number | null;
+  totalBaseUnits: number | null;
+  purchaseCost: number | null;
+  sellingMrp: number | null;
+  gstRate: number | null;
+};
+
+type CompleteInwardItemDraft = InwardItemDraft & InwardItem;
+
+function isCompleteInwardItemDraft(item: InwardItemDraft): item is CompleteInwardItemDraft {
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  return Boolean(
+    item.medicineName.trim() &&
+    item.dosageForm &&
+    item.category &&
+    item.batchNumber.trim() &&
+    /^\d{4}-(0[1-9]|1[0-2])$/.test(item.expiryDate) &&
+    item.expiryDate >= currentMonth &&
+    typeof item.packSize === 'number' &&
+    Number.isInteger(item.packSize) &&
+    item.packSize >= 1 &&
+    typeof item.quantity === 'number' &&
+    Number.isInteger(item.quantity) &&
+    item.quantity >= 1 &&
+    typeof item.freeQty === 'number' &&
+    Number.isInteger(item.freeQty) &&
+    item.freeQty >= 0 &&
+    typeof item.purchaseCost === 'number' &&
+    Number.isFinite(item.purchaseCost) &&
+    item.purchaseCost >= 0 &&
+    typeof item.sellingMrp === 'number' &&
+    Number.isFinite(item.sellingMrp) &&
+    item.sellingMrp >= 0 &&
+    typeof item.gstRate === 'number' &&
+    [0, 5, 12, 18, 28].includes(item.gstRate)
+  );
 }
 
 export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
@@ -149,21 +198,26 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
           setInvoiceDate(parsed.supplier.invoiceDate);
         }
 
-        const formattedItems: InwardItem[] = parsed.items.map(it => {
-          const packSize = Number(it.packSize) || 0;
-          const freeQty = Number(it.freeQty) || 0;
-          const quantity = Number(it.quantity) || 0;
-          const purchaseCost = Number(it.purchaseCost) || 0;
-          const sellingMrp = Number(it.sellingMrp) || 0;
-          const unitMrp = it.unitMrp || (packSize ? Math.round((sellingMrp / packSize) * 100) / 100 : 0);
-          const totalBaseUnits = (quantity + freeQty) * packSize;
+        const formattedItems: InwardItemDraft[] = parsed.items.map(it => {
+          const matchedMedicine = medicines.find(medicine => medicine.id === it.matchedMedicineId);
+          const packSize = it.packSize ?? null;
+          const quantity = it.quantity;
+          const freeQty = it.freeQty;
+          const purchaseCost = it.purchaseCost;
+          const sellingMrp = it.sellingMrp;
+          const unitMrp = it.unitMrp ?? (
+            typeof sellingMrp === 'number' && typeof packSize === 'number' && packSize > 0
+              ? Math.round((sellingMrp / packSize) * 100) / 100
+              : null
+          );
+          const totalBaseUnits = it.totalBaseUnits ?? null;
 
           return {
             medicineName: it.medicineName,
             genericName: it.genericName || '',
-            dosageForm: it.dosageForm,
+            dosageForm: it.dosageForm ?? matchedMedicine?.dosageForm ?? null,
             strength: it.strength || '',
-            category: it.category,
+            category: it.category ?? matchedMedicine?.category ?? null,
             batchNumber: it.batchNumber || '',
             mfgDate: it.mfgDate || '',
             expiryDate: it.expiryDate || '',
@@ -175,7 +229,7 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
             totalBaseUnits,
             purchaseCost,
             sellingMrp,
-            gstRate: (it.gstRate !== undefined && !isNaN(Number(it.gstRate))) ? Number(it.gstRate) : 0,
+            gstRate: it.gstRate,
             hsnCode: it.hsnCode || '',
             rackLocation: it.rackLocation || '',
             barcode: '',
@@ -184,7 +238,12 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
 
         setInwardItems(formattedItems);
         sound.playSuccessChime();
-        setAiAutofillMessage(`✓ Auto-filled ${formattedItems.length} items from invoice!`);
+        const incompleteCount = formattedItems.filter(item => !isCompleteInwardItemDraft(item)).length;
+        setAiAutofillMessage(
+          incompleteCount > 0
+            ? `Auto-filled ${formattedItems.length} items. ${incompleteCount} need required fields verified or entered before saving.`
+            : `Auto-filled ${formattedItems.length} items from invoice. Verify every value before saving.`
+        );
         setTimeout(() => setAiAutofillMessage(null), 5000);
       }
     } catch (err: any) {
@@ -195,7 +254,7 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
     }
   };
 
-  const [inwardItems, setInwardItems] = useState<InwardItem[]>([]);
+  const [inwardItems, setInwardItems] = useState<InwardItemDraft[]>([]);
 
   const handleAddLineItem = () => {
     setInwardItems(prev => [
@@ -210,7 +269,10 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
         mfgDate: '',
         expiryDate: '',
         quantity: 0,
+        freeQty: 0,
         packSize: 0,
+        unitMrp: null,
+        totalBaseUnits: null,
         purchaseCost: 0,
         sellingMrp: 0,
         gstRate: 12,
@@ -220,7 +282,7 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
     ]);
   };
 
-  const updateInwardLine = (index: number, field: keyof InwardItem, value: unknown) => {
+  const updateInwardLine = (index: number, field: keyof InwardItemDraft, value: unknown) => {
     setInwardItems(prev => {
       const updated = [...prev];
       updated[index] = { ...updated[index], [field]: value };
@@ -233,6 +295,11 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
   };
 
   // Compute inward totals
+  const inwardTotalsComplete = inwardItems.every(item =>
+    typeof item.quantity === 'number' &&
+    typeof item.purchaseCost === 'number' &&
+    typeof item.gstRate === 'number'
+  );
   let inwardTaxable = 0;
   let inwardGst = 0;
   inwardItems.forEach(it => {
@@ -288,23 +355,13 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
       return;
     }
 
-    const invalidItemIndex = inwardItems.findIndex(item =>
-      !item.medicineName.trim() ||
-      !item.batchNumber.trim() ||
-      !item.expiryDate ||
-      item.expiryDate < new Date().toISOString().slice(0, 7) ||
-      !Number.isInteger(item.packSize) ||
-      item.packSize! < 1 ||
-      !Number.isInteger(item.quantity) ||
-      item.quantity < 1 ||
-      item.purchaseCost < 0 ||
-      item.sellingMrp < 0
-    );
+    const invalidItemIndex = inwardItems.findIndex(item => !isCompleteInwardItemDraft(item));
     if (invalidItemIndex !== -1) {
-      alert(`Complete the medicine name, batch number, expiry, pack size, quantity, and prices for item ${invalidItemIndex + 1}.`);
+      alert(`Complete the medicine name, dosage form, category, batch number, expiry, pack size, billed/free quantities, prices, and GST for item ${invalidItemIndex + 1}.`);
       return;
     }
 
+    const completeInwardItems = inwardItems.filter(isCompleteInwardItemDraft);
     const newInward: PurchaseInward = {
       id: `inward-${Date.now()}`,
       inwardNumber: `GRN/${new Date().getFullYear()}/${Math.floor(1000 + Math.random() * 9000)}`,
@@ -314,7 +371,7 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
       invoiceDate,
       receivedDate: new Date().toISOString().split('T')[0],
       billImageUrl: billImageUrl || undefined,
-      items: inwardItems,
+      items: completeInwardItems,
       taxableTotal: inwardTaxable,
       gstTotal: inwardGst,
       netBillAmount: inwardNet,
@@ -837,6 +894,11 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                 <div className="p-3 space-y-3 max-h-72 overflow-y-auto">
                   {inwardItems.map((item, idx) => (
                     <div key={idx} className="p-3 bg-slate-50/70 border border-slate-200 rounded-lg space-y-2">
+                      {!isCompleteInwardItemDraft(item) && (
+                        <p className="text-[11px] font-semibold text-red-800 bg-red-50 border border-red-200 rounded px-2 py-1">
+                          Required invoice fields are missing or invalid. Enter the values from the original invoice before saving.
+                        </p>
+                      )}
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <div>
                           <label className="text-[10px] font-semibold text-slate-600 block">Medicine Name *</label>
@@ -867,7 +929,7 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                               required
                               value={item.batchNumber}
                               onChange={e => updateInwardLine(idx, 'batchNumber', e.target.value)}
-                              className="w-full px-2 py-1 border border-slate-300 rounded text-xs font-mono uppercase focus:outline-emerald-600"
+                              className={`w-full px-2 py-1 border rounded text-xs font-mono uppercase focus:outline-emerald-600 ${item.batchNumber.trim() ? 'border-slate-300' : 'border-red-400 bg-red-50'}`}
                             />
                           </div>
                           <div>
@@ -877,9 +939,34 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                               required
                               value={item.expiryDate}
                               onChange={e => updateInwardLine(idx, 'expiryDate', e.target.value)}
-                              className="w-full px-2 py-1 border border-slate-300 rounded text-xs font-mono text-rose-600 focus:outline-emerald-600"
+                              className={`w-full px-2 py-1 border rounded text-xs font-mono text-rose-600 focus:outline-emerald-600 ${item.expiryDate ? 'border-slate-300' : 'border-red-400 bg-red-50'}`}
                             />
                           </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-[10px] font-semibold text-slate-600 block">Dosage Form *</label>
+                          <select
+                            value={item.dosageForm ?? ''}
+                            onChange={event => updateInwardLine(idx, 'dosageForm', event.target.value || null)}
+                            className={`w-full px-2 py-1 border rounded text-xs ${item.dosageForm ? 'border-slate-300 bg-white' : 'border-red-400 bg-red-50'}`}
+                          >
+                            <option value="">Select dosage form</option>
+                            {INVOICE_DOSAGE_FORMS.map(form => <option key={form} value={form}>{form}</option>)}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-semibold text-slate-600 block">Medicine Category *</label>
+                          <select
+                            value={item.category ?? ''}
+                            onChange={event => updateInwardLine(idx, 'category', event.target.value || null)}
+                            className={`w-full px-2 py-1 border rounded text-xs ${item.category ? 'border-slate-300 bg-white' : 'border-red-400 bg-red-50'}`}
+                          >
+                            <option value="">Select medicine category</option>
+                            {INVOICE_CATEGORIES.map(category => <option key={category} value={category}>{category}</option>)}
+                          </select>
                         </div>
                       </div>
 
@@ -902,9 +989,15 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                             required
                             value={item.packSize ?? ''}
                             onChange={e => {
-                              const ps = Number(e.target.value) || 0;
+                              const ps = e.target.value === '' ? null : Number(e.target.value);
                               updateInwardLine(idx, 'packSize', ps);
-                              updateInwardLine(idx, 'unitMrp', ps > 0 ? Math.round((item.sellingMrp / ps) * 100) / 100 : 0);
+                              updateInwardLine(
+                                idx,
+                                'unitMrp',
+                                typeof ps === 'number' && ps > 0 && typeof item.sellingMrp === 'number'
+                                  ? Math.round((item.sellingMrp / ps) * 100) / 100
+                                  : null
+                              );
                             }}
                             className="w-full px-2 py-1 border border-slate-300 rounded text-xs font-mono focus:outline-emerald-600"
                           />
@@ -915,8 +1008,8 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                             type="number"
                             min="1"
                             required
-                            value={item.quantity}
-                            onChange={e => updateInwardLine(idx, 'quantity', Number(e.target.value))}
+                            value={item.quantity ?? ''}
+                            onChange={e => updateInwardLine(idx, 'quantity', e.target.value === '' ? null : Number(e.target.value))}
                             className="w-full px-2 py-1 border border-slate-300 rounded text-xs font-mono font-bold focus:outline-emerald-600"
                           />
                         </div>
@@ -925,9 +1018,9 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                           <input
                             type="number"
                             min="0"
-                            placeholder="0"
-                            value={item.freeQty || 0}
-                            onChange={e => updateInwardLine(idx, 'freeQty', Number(e.target.value))}
+                            placeholder="Enter quantity"
+                            value={item.freeQty ?? ''}
+                            onChange={e => updateInwardLine(idx, 'freeQty', e.target.value === '' ? null : Number(e.target.value))}
                             className="w-full px-2 py-1 border border-slate-300 rounded text-xs font-mono focus:outline-emerald-600"
                           />
                         </div>
@@ -937,8 +1030,8 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                             type="number"
                             step="0.01"
                             min="0"
-                            value={item.purchaseCost}
-                            onChange={e => updateInwardLine(idx, 'purchaseCost', Number(e.target.value))}
+                            value={item.purchaseCost ?? ''}
+                            onChange={e => updateInwardLine(idx, 'purchaseCost', e.target.value === '' ? null : Number(e.target.value))}
                             className="w-full px-2 py-1 border border-slate-300 rounded text-xs font-mono focus:outline-emerald-600"
                           />
                         </div>
@@ -949,11 +1042,17 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                             step="0.01"
                             min="0"
                             required
-                            value={item.sellingMrp}
+                            value={item.sellingMrp ?? ''}
                             onChange={e => {
-                              const mrp = Number(e.target.value) || 0;
+                              const mrp = e.target.value === '' ? null : Number(e.target.value);
                               updateInwardLine(idx, 'sellingMrp', mrp);
-                              updateInwardLine(idx, 'unitMrp', item.packSize ? Math.round((mrp / item.packSize) * 100) / 100 : 0);
+                              updateInwardLine(
+                                idx,
+                                'unitMrp',
+                                typeof mrp === 'number' && typeof item.packSize === 'number' && item.packSize > 0
+                                  ? Math.round((mrp / item.packSize) * 100) / 100
+                                  : null
+                              );
                             }}
                             className="w-full px-2 py-1 border border-slate-300 rounded text-xs font-mono focus:outline-emerald-600"
                           />
@@ -961,17 +1060,27 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                         <div>
                           <label className="text-[10px] font-semibold text-slate-600 block">GST %</label>
                           <select
-                            value={item.gstRate}
-                            onChange={e => updateInwardLine(idx, 'gstRate', Number(e.target.value))}
+                            value={item.gstRate ?? ''}
+                            onChange={e => updateInwardLine(idx, 'gstRate', e.target.value === '' ? null : Number(e.target.value))}
                             className="w-full px-2 py-1 border border-slate-300 rounded text-xs focus:outline-emerald-600 bg-white"
                           >
+                            <option value="">Select</option>
                             {[0, 5, 12, 18, 28].map(r => <option key={r} value={r}>{r}%</option>)}
                           </select>
                         </div>
                       </div>
                       <div className="flex items-center justify-between pt-1 text-[11px] text-slate-500 border-t border-slate-200/60">
                         <span>
-                          Loose Tablet MRP: <b className="text-emerald-700 font-mono">₹{(item.packSize ? item.sellingMrp / item.packSize : 0).toFixed(2)}</b> per unit • Total Base Units: <b className="text-slate-800 font-mono">{(item.quantity + (item.freeQty || 0)) * (item.packSize || 0)}</b>
+                          Loose Tablet MRP: <b className="text-emerald-700 font-mono">
+                            {typeof item.packSize === 'number' && item.packSize > 0 && typeof item.sellingMrp === 'number'
+                              ? `₹${(item.sellingMrp / item.packSize).toFixed(2)}`
+                              : 'Needs review'}
+                          </b> per unit • Total Base Units: <b className="text-slate-800 font-mono">
+                            {typeof item.quantity === 'number' && typeof item.freeQty === 'number' &&
+                            typeof item.packSize === 'number' && item.packSize > 0
+                              ? (item.quantity + item.freeQty) * item.packSize
+                              : 'Needs review'}
+                          </b>
                         </span>
                         <button
                           type="button"
@@ -991,15 +1100,15 @@ export const PurchasesSuppliersView: React.FC<PurchasesSuppliersViewProps> = ({
                 <div className="flex items-center gap-4 text-xs">
                   <div>
                     <span className="text-slate-400 block text-[10px]">Taxable Amount</span>
-                    <span className="font-mono font-bold">₹{inwardTaxable.toFixed(2)}</span>
+                    <span className="font-mono font-bold">{inwardTotalsComplete ? `₹${inwardTaxable.toFixed(2)}` : 'Needs review'}</span>
                   </div>
                   <div>
                     <span className="text-slate-400 block text-[10px]">GST Total</span>
-                    <span className="font-mono font-bold">₹{inwardGst.toFixed(2)}</span>
+                    <span className="font-mono font-bold">{inwardTotalsComplete ? `₹${inwardGst.toFixed(2)}` : 'Needs review'}</span>
                   </div>
                   <div>
                     <span className="text-emerald-400 block text-[10px] uppercase font-bold">NET INWARD BILL</span>
-                    <span className="font-mono text-lg font-extrabold text-emerald-400">₹{inwardNet.toFixed(2)}</span>
+                    <span className="font-mono text-lg font-extrabold text-emerald-400">{inwardTotalsComplete ? `₹${inwardNet.toFixed(2)}` : 'Needs review'}</span>
                   </div>
                 </div>
 
