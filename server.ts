@@ -43,7 +43,6 @@ async function startServer() {
     });
   }
 
-  const aiRequestWindows = new Map<string, { count: number; expiresAt: number }>();
   const invoiceParserVersion = '2026-11-05.3';
   const authenticateStaff: express.RequestHandler = async (_req, res, next) => {
     const token = _req.header('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1];
@@ -133,26 +132,6 @@ async function startServer() {
       console.error('[AI Auth] Firebase staff verification failed:', error);
       res.status(503).json({ error: 'Unable to verify the pharmacy staff account. Try again shortly.' });
     }
-  };
-
-  const limitAiRequests: express.RequestHandler = (_req, res, next) => {
-    const key = String(res.locals.staffUid || 'unknown');
-    const now = Date.now();
-    const current = aiRequestWindows.get(key);
-    if (!current || current.expiresAt <= now) {
-      aiRequestWindows.set(key, { count: 1, expiresAt: now + 60_000 });
-    } else if (current.count >= 10) {
-      res.status(429).json({ error: 'AI request limit reached. Wait one minute and try again.' });
-      return;
-    } else {
-      current.count++;
-    }
-    if (aiRequestWindows.size > 1000) {
-      for (const [userId, window] of aiRequestWindows) {
-        if (window.expiresAt <= now) aiRequestWindows.delete(userId);
-      }
-    }
-    next();
   };
 
   // In-memory circuit breaker for models with exhausted quota (429 RESOURCE_EXHAUSTED)
@@ -287,6 +266,74 @@ async function startServer() {
     }
   }
 
+  async function callOpenRouterChat(
+    messages: Array<{ role: string; content: string }>,
+    model: string,
+    timeoutMs = 90000
+  ): Promise<{ text: string; usedModel: string }> {
+    if (!openRouterApiKey) {
+      throw new Error('OPENROUTER_NOT_CONFIGURED: Set OPENROUTER_API_KEY on the server to enable chat fallback.');
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${openRouterApiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 8192,
+          messages,
+        }),
+        signal: controller.signal,
+      });
+      const body = await response.json().catch(() => null) as {
+        choices?: unknown;
+        model?: string;
+        error?: { message?: string; type?: string };
+      } | null;
+
+      if (!response.ok) {
+        const providerMessage = body?.error?.message || `OpenRouter returned HTTP ${response.status}`;
+        if (response.status === 401 || response.status === 403) {
+          throw new Error('OPENROUTER_INVALID_KEY: OpenRouter rejected the API key. Verify OPENROUTER_API_KEY in the server environment.');
+        }
+        if (response.status === 402) {
+          throw new Error('OPENROUTER_CREDITS: OpenRouter account has insufficient credits.');
+        }
+        if (response.status === 429) {
+          throw new Error('OPENROUTER_QUOTA: OpenRouter rate or usage limit reached.');
+        }
+        if (response.status === 503 || response.status === 529) {
+          throw new Error('OPENROUTER_BUSY: OpenRouter or its model provider is temporarily overloaded.');
+        }
+        throw new Error(`OPENROUTER_UNAVAILABLE: OpenRouter could not process this request (HTTP ${response.status}). ${providerMessage}`);
+      }
+
+      const choices = body?.choices;
+      if (!Array.isArray(choices) || choices.length === 0) {
+        throw new Error('OPENROUTER_EMPTY_RESPONSE: OpenRouter returned no response.');
+      }
+      const firstChoice = choices[0] as { message?: { content?: string } };
+      const content = firstChoice.message?.content;
+      if (typeof content !== 'string' || content.trim().length === 0) {
+        throw new Error('OPENROUTER_EMPTY_RESPONSE: OpenRouter returned no text.');
+      }
+      return { text: content.trim(), usedModel: body?.model || model };
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new Error('OPENROUTER_TIMEOUT: OpenRouter chat request timed out.');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
   // Health check endpoint
   app.get('/api/health', (req, res) => {
     res.json({
@@ -382,7 +429,7 @@ async function startServer() {
   }
 
   // Invoice parsing endpoint with Gemini primary and OpenRouter fallback
-  app.post('/api/gemini/parse-invoice', authenticateStaff, limitAiRequests, async (req, res) => {
+  app.post('/api/gemini/parse-invoice', authenticateStaff, async (req, res) => {
     try {
       const { imageBase64, mimeType = 'image/jpeg', existingCatalog = [] } = req.body;
       const submittedImages = Array.isArray(req.body.images)
@@ -863,9 +910,16 @@ Extract every single line item visible on the invoice. Return ONLY the raw JSON 
   });
 
   // AI Assistant Chat & Actions endpoint
-  app.post('/api/gemini/chat', authenticateStaff, limitAiRequests, async (req, res) => {
+  app.post('/api/gemini/chat', authenticateStaff, async (req, res) => {
+    let message = '';
+    let history: { role: string; text: string }[] = [];
+    let context: any = {};
+    let attachedImage: { base64: string; mimeType: string } | undefined;
+    let pharmacyContext = '';
+    let systemInstruction = '';
+
     try {
-      const { message, history = [], context = {}, attachedImage } = req.body;
+      ({ message, history = [], context = {}, attachedImage } = req.body);
 
       if (!message && !attachedImage) {
         return res.status(400).json({ error: 'Message or image required' });
@@ -877,7 +931,7 @@ Extract every single line item visible on the invoice. Return ONLY the raw JSON 
         });
       }
 
-      const pharmacyContext = `
+      pharmacyContext = `
 Current Pharmacy Live Context:
 - Store Name: ${context.storeName || 'DRUGS LITES PHARMA'}
 - Total Registered Products: ${context.totalMedicines || 0}
@@ -887,7 +941,7 @@ Current Pharmacy Live Context:
 - Today's Sales: ${context.todaySalesCount || 0} bills, Total Revenue: ₹${context.todayRevenue || 0}
 `;
 
-      const systemInstruction = `You are "Dr. Maya", an AI inventory and pharmacy-records assistant for "DRUGS LITES PHARMA".
+      systemInstruction = `You are "Dr. Maya", an AI inventory and pharmacy-records assistant for "DRUGS LITES PHARMA".
 
 CRITICAL INSTRUCTIONS:
 1. Do not diagnose, recommend medicines or doses, assess drug interactions, or give clinical advice. Refer clinical questions to a licensed pharmacist or doctor.
@@ -966,10 +1020,75 @@ CRITICAL INSTRUCTIONS:
 
       return res.status(200).json(parsedResult);
     } catch (err: unknown) {
-      console.error('[Dr. Maya AI] Assistant request failed:', err);
-      const message = err instanceof Error ? err.message : String(err);
+      const geminiError = err instanceof Error ? err : new Error(String(err));
+      const geminiMessage = geminiError.message;
+
+      const isRetryableGeminiError =
+        geminiMessage.startsWith('MODEL_TIMEOUT:') ||
+        geminiMessage.startsWith('AI_TIMEOUT:') ||
+        geminiMessage.startsWith('AI_BUSY:') ||
+        geminiMessage.startsWith('AI_QUOTA_COOLDOWN:') ||
+        geminiMessage.startsWith('AI_QUOTA:') ||
+        geminiMessage.includes('429') ||
+        geminiMessage.includes('RESOURCE_EXHAUSTED') ||
+        /50[0-9]/.test(geminiMessage) ||
+        geminiMessage.includes('ECONNREFUSED') ||
+        geminiMessage.includes('ENOTFOUND') ||
+        geminiMessage.includes('network') ||
+        geminiMessage.includes('fetch');
+
+      if (isRetryableGeminiError && openRouterApiKey) {
+        try {
+          console.warn('[Dr. Maya AI] Gemini failed; trying OpenRouter fallback:', geminiMessage.slice(0, 180));
+
+          const openRouterMessages: Array<{ role: string; content: string }> = [];
+          openRouterMessages.push({ role: 'system', content: systemInstruction });
+
+          if (Array.isArray(history) && history.length > 0) {
+            history.slice(-6).forEach(h => {
+              openRouterMessages.push({
+                role: h.role === 'assistant' || h.role === 'model' ? 'assistant' : 'user',
+                content: h.text,
+              });
+            });
+          }
+
+          const userContentParts: string[] = [];
+          if (attachedImage) {
+            userContentParts.push(`[Image attached: ${attachedImage.mimeType}]`);
+          }
+          userContentParts.push(`${pharmacyContext}\n\nUser Message: ${message || 'Please examine this image and check inventory.'}`);
+          openRouterMessages.push({ role: 'user', content: userContentParts.join('\n') });
+
+          const openRouterResponse = await callOpenRouterChat(openRouterMessages, openRouterInvoiceModel, 90000);
+          const responseText = openRouterResponse.text || '{}';
+
+          let parsedResult;
+          try {
+            parsedResult = JSON.parse(responseText);
+          } catch {
+            parsedResult = {
+              thinking: 'The assistant response could not be parsed as structured data.',
+              reply: responseText,
+              matchedInventoryItems: [],
+              suggestedActions: [],
+              quickReplies: ['Check low stock', 'Upload invoice', 'View inventory'],
+            };
+          }
+
+          return res.status(200).json(parsedResult);
+        } catch (openRouterErr: unknown) {
+          const orMessage = openRouterErr instanceof Error ? openRouterErr.message : String(openRouterErr);
+          console.error('[Dr. Maya AI] OpenRouter fallback also failed:', orMessage);
+          return res.status(503).json({
+            error: 'Both Gemini and OpenRouter failed to complete this request. Please try again shortly.',
+          });
+        }
+      }
+
+      console.error('[Dr. Maya AI] Assistant request failed:', geminiError.message);
       return res.status(503).json({
-        error: message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
+        error: geminiMessage.includes('429') || geminiMessage.includes('RESOURCE_EXHAUSTED')
           ? 'The AI assistant is temporarily unavailable because its service quota has been reached.'
           : 'The AI assistant could not complete this request. Verify the service configuration and try again.',
       });
