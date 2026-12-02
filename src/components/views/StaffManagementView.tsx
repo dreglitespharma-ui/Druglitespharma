@@ -6,12 +6,23 @@ import { FirestoreSyncService } from '../../firebase/firestoreService';
 
 const STAFF_ROLES: StaffRole[] = ['Admin', 'Pharmacist', 'Cashier', 'Inventory Manager'];
 
+function getStaffActionError(error: unknown): string {
+  if (!(error instanceof Error)) return 'The staff account operation failed. Try again or contact an administrator.';
+  try {
+    const firestoreError = JSON.parse(error.message) as { error?: unknown };
+    if (typeof firestoreError.error === 'string') return firestoreError.error;
+  } catch {
+    return error.message;
+  }
+  return error.message;
+}
+
 interface StaffManagementViewProps {
   staffList: StaffMember[];
   activeStaff: StaffMember;
   onAddStaff: (staff: StaffMember) => void;
-  onUpdateStaff: (staff: StaffMember) => void;
-  onDeleteStaff: (staffId: string) => void;
+  onUpdateStaff: (staff: StaffMember) => Promise<void>;
+  onDeleteStaff: (staffId: string) => Promise<void>;
   onSwitchStaff: (staffId: string) => void;
 }
 
@@ -26,6 +37,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [editingStaff, setEditingStaff] = useState<StaffMember | null>(null);
   const [staffToDelete, setStaffToDelete] = useState<StaffMember | null>(null);
+  const [isDeletingStaff, setIsDeletingStaff] = useState<boolean>(false);
+  const [isSavingStaff, setIsSavingStaff] = useState<boolean>(false);
   const [actionAlert, setActionAlert] = useState<{ title: string; message: string } | null>(null);
   const [deleteSuccessName, setDeleteSuccessName] = useState<string | null>(null);
   const [accountRequests, setAccountRequests] = useState<StaffAccountRequest[]>([]);
@@ -92,9 +105,9 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
     setIsModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !username.trim()) return;
+    if (!name.trim() || !username.trim() || isSavingStaff) return;
 
     if (editingStaff) {
       const updated: StaffMember = {
@@ -106,8 +119,20 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
         role,
         pharmacistRegNo: regNo || undefined,
       };
-      onUpdateStaff(updated);
-      sound.playSuccessChime();
+      setIsSavingStaff(true);
+      try {
+        await onUpdateStaff(updated);
+        sound.playSuccessChime();
+        setIsModalOpen(false);
+      } catch (error) {
+        console.error('[StaffManagement] Could not update staff profile:', error);
+        setActionAlert({
+          title: 'Staff Profile Could Not Be Updated',
+          message: getStaffActionError(error),
+        });
+      } finally {
+        setIsSavingStaff(false);
+      }
     } else {
       const newStaff: StaffMember = {
         id: `staff-${Date.now()}`,
@@ -122,9 +147,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
       };
       onAddStaff(newStaff);
       sound.playSuccessChime();
+      setIsModalOpen(false);
     }
-
-    setIsModalOpen(false);
   };
 
   const handleDeleteClick = (staff: StaffMember) => {
@@ -136,11 +160,10 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
       return;
     }
 
-    const adminCount = staffList.filter(s => s.role === 'Admin').length;
-    if (staff.role === 'Admin' && adminCount <= 1) {
+    if (staff.role === 'Admin') {
       setActionAlert({
-        title: 'Protected Primary Admin',
-        message: 'Cannot delete the primary Store Owner / Admin account. At least one Administrator account must remain active.',
+        title: 'Protected Administrator Account',
+        message: 'Administrator accounts are protected from deactivation. Assign another active role to this staff member before deactivating them.',
       });
       return;
     }
@@ -156,14 +179,25 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
     setStaffToDelete(staff);
   };
 
-  const handleConfirmDelete = () => {
-    if (!staffToDelete) return;
+  const handleConfirmDelete = async () => {
+    if (!staffToDelete || isDeletingStaff) return;
     const removedName = staffToDelete.name;
-    onDeleteStaff(staffToDelete.id);
-    setStaffToDelete(null);
-    sound.playWarningBeep();
-    setDeleteSuccessName(removedName);
-    setTimeout(() => setDeleteSuccessName(null), 3500);
+    setIsDeletingStaff(true);
+    try {
+      await onDeleteStaff(staffToDelete.id);
+      setStaffToDelete(null);
+      sound.playWarningBeep();
+      setDeleteSuccessName(removedName);
+      setTimeout(() => setDeleteSuccessName(null), 3500);
+    } catch (error) {
+      console.error('[StaffManagement] Could not deactivate staff account:', error);
+      setActionAlert({
+        title: 'Staff Access Could Not Be Deactivated',
+        message: getStaffActionError(error),
+      });
+    } finally {
+      setIsDeletingStaff(false);
+    }
   };
 
   const handleApproveRequest = async (request: StaffAccountRequest) => {
@@ -177,7 +211,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
       sound.playSuccessChime();
     } catch (error) {
       console.error('[StaffManagement] Could not approve account request:', error);
-      setRequestError(error instanceof Error ? error.message : 'Could not approve this account request.');
+      setRequestError(getStaffActionError(error));
     } finally {
       setProcessingRequestUid(null);
     }
@@ -194,7 +228,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
       sound.playWarningBeep();
     } catch (error) {
       console.error('[StaffManagement] Could not reject account request:', error);
-      setRequestError(error instanceof Error ? error.message : 'Could not reject this account request.');
+      setRequestError(getStaffActionError(error));
     } finally {
       setProcessingRequestUid(null);
     }
@@ -207,7 +241,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
         <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs flex items-center justify-between shadow-xs animate-in fade-in duration-200">
           <div className="flex items-center gap-2 font-medium">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>Staff member <strong>{deleteSuccessName}</strong> was successfully deleted.</span>
+            <span>Access for <strong>{deleteSuccessName}</strong> was successfully deactivated.</span>
           </div>
           <button
             onClick={() => setDeleteSuccessName(null)}
@@ -421,7 +455,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                         <button
                           onClick={() => handleDeleteClick(staff)}
                           className="p-1.5 rounded-lg border border-slate-200 hover:border-rose-400 hover:bg-rose-50 text-slate-500 hover:text-rose-600 transition-colors cursor-pointer"
-                          title="Delete Staff Account"
+                          title="Deactivate Staff Access"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -514,13 +548,23 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                 <select
                   value={role}
                   onChange={e => setRole(e.target.value as StaffRole)}
-                  className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs focus:outline-emerald-600 bg-white"
+                  disabled={Boolean(editingStaff && (
+                    editingStaff.role === 'Admin' || editingStaff.id === activeStaff.id
+                  )) || isSavingStaff}
+                  className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs focus:outline-emerald-600 bg-white disabled:bg-slate-100 disabled:text-slate-500"
                 >
                   <option value="Admin">Admin (Full Store Control)</option>
                   <option value="Pharmacist">Pharmacist (Dispensing & Schedule Rx)</option>
                   <option value="Cashier">Cashier (POS Billing Only)</option>
                   <option value="Inventory Manager">Inventory Manager (Stock & Inward)</option>
                 </select>
+                {editingStaff && (
+                  editingStaff.role === 'Admin' || editingStaff.id === activeStaff.id
+                ) && (
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Admin and current-session roles are protected.
+                  </p>
+                )}
               </div>
 
               {role === 'Pharmacist' && (
@@ -539,22 +583,24 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
               )}
 
               <p className="text-[11px] leading-relaxed text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
-                This creates a staff profile only. To create a sign-in, ask the person to submit an account request and approve it above.
+                This creates a profile only, not a Firebase login. Staff must create an account and request access using this same email; approve the request above to link the login.
               </p>
 
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setIsModalOpen(false)}
+                  onClick={() => !isSavingStaff && setIsModalOpen(false)}
+                  disabled={isSavingStaff}
                   className="px-3 py-1.5 border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs cursor-pointer"
+                  disabled={isSavingStaff}
+                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs cursor-pointer disabled:opacity-50"
                 >
-                  {editingStaff ? 'Save Profile' : 'Create Profile'}
+                  {isSavingStaff ? 'Saving…' : editingStaff ? 'Save Profile' : 'Create Profile'}
                 </button>
               </div>
             </form>
@@ -562,7 +608,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
         </div>
       )}
 
-      {/* Delete Staff In-App Confirmation Modal (Ensures 100% reliable deletion without iframe alert blocks) */}
+      {/* Deactivate staff access without removing historical profile data. */}
       {staffToDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
           <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
@@ -572,12 +618,13 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                   <Trash2 className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">Delete Staff Account</h3>
-                  <p className="text-[11px] text-slate-500">Revoke system access and credential profile</p>
+                  <h3 className="text-sm font-bold text-slate-900">Deactivate Staff Account</h3>
+                  <p className="text-[11px] text-slate-500">Revoke access and preserve historical records</p>
                 </div>
               </div>
               <button
-                onClick={() => setStaffToDelete(null)}
+                onClick={() => !isDeletingStaff && setStaffToDelete(null)}
+                disabled={isDeletingStaff}
                 className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -586,7 +633,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
 
             <div className="p-5 space-y-3.5">
               <p className="text-xs text-slate-700 leading-relaxed">
-                Are you sure you want to permanently delete the account for{' '}
+                Are you sure you want to deactivate access for{' '}
                 <strong className="text-slate-900 font-bold">{staffToDelete.name}</strong>?
               </p>
 
@@ -608,25 +655,27 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
               <div className="p-3 bg-amber-50 rounded-xl border border-amber-200/80 flex items-start gap-2.5 text-amber-800 text-[11px]">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <p>
-                  This will immediately remove this staff member's login access, POS billing rights, and shift sessions.
+                  This disables sign-in and POS access. The staff profile, billing history, and audit records are retained.
                 </p>
               </div>
 
               <div className="pt-2 flex justify-end gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setStaffToDelete(null)}
+                  onClick={() => !isDeletingStaff && setStaffToDelete(null)}
+                  disabled={isDeletingStaff}
                   className="px-3.5 py-2 border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
-                  onClick={handleConfirmDelete}
+                  onClick={() => void handleConfirmDelete()}
+                  disabled={isDeletingStaff}
                   className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>Yes, Delete Account</span>
+                  <span>{isDeletingStaff ? 'Deactivating…' : 'Yes, Deactivate Account'}</span>
                 </button>
               </div>
             </div>

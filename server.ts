@@ -102,7 +102,10 @@ async function startServer() {
         const response = await fetch(`${documentsUrl}/${documentPath}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (!response.ok) return null;
+        if (response.status === 404) return null;
+        if (!response.ok) {
+          throw new Error(`Firestore staff authorization check failed with HTTP ${response.status}.`);
+        }
         return await response.json() as { fields?: Record<string, Record<string, unknown>> };
       };
       const account = await getStaffDocument(`staff_accounts/${encodeURIComponent(uid)}`);
@@ -112,6 +115,17 @@ async function startServer() {
       const role = accountFields?.role?.stringValue;
       if (!enabled || typeof staffId !== 'string' || typeof role !== 'string') {
         res.status(403).json({ error: 'This Firebase account is not authorized for an active pharmacy staff profile.' });
+        return;
+      }
+
+      const accessRequest = await getStaffDocument(`account_requests/${encodeURIComponent(uid)}`);
+      const accessRequestStatus = accessRequest?.fields?.status?.stringValue;
+      if (accessRequest && accessRequestStatus !== 'approved') {
+        res.status(403).json({
+          error: accessRequestStatus === 'pending'
+            ? 'Pharmacy access is still pending administrator approval.'
+            : 'This pharmacy access request is not approved.',
+        });
         return;
       }
 

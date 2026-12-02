@@ -19,7 +19,11 @@ service cloud.firestore {
         && get(accountPath()).data.enabled == true
         && exists(staffProfilePath())
         && get(staffProfilePath()).data.status == 'Active'
-        && get(staffProfilePath()).data.role == get(accountPath()).data.role;
+        && get(staffProfilePath()).data.role == get(accountPath()).data.role
+        && (
+          !exists(/databases/$(database)/documents/account_requests/$(request.auth.uid))
+          || get(/databases/$(database)/documents/account_requests/$(request.auth.uid)).data.status == 'approved'
+        );
     }
 
     function isAdmin() {
@@ -43,12 +47,23 @@ service cloud.firestore {
     match /staff_accounts/{uid} {
       allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
       allow list: if isAdmin();
-      allow create, update: if isAdmin()
+      allow create: if isAdmin()
         && request.resource.data.keys().hasOnly(['enabled', 'staffId', 'role'])
         && request.resource.data.enabled is bool
         && isValidId(request.resource.data.staffId)
         && isValidRole(request.resource.data.role);
-      allow delete: if isAdmin();
+      allow update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['enabled', 'staffId', 'role'])
+        && request.resource.data.enabled is bool
+        && isValidId(request.resource.data.staffId)
+        && isValidRole(request.resource.data.role)
+        && request.resource.data.staffId == resource.data.staffId
+        && (uid != request.auth.uid || request.resource.data.role == resource.data.role)
+        && (resource.data.role != 'Admin'
+          || (request.resource.data.enabled == true
+            && request.resource.data.staffId == resource.data.staffId
+            && request.resource.data.role == resource.data.role));
+      allow delete: if false;
     }
 
     match /account_requests/{uid} {
@@ -191,7 +206,7 @@ service cloud.firestore {
       allow get: if hasActiveStaffAccount()
         && (isAdmin() || resource.data.id == get(accountPath()).data.staffId);
       allow list: if isAdmin();
-      allow create, update: if isAdmin()
+      allow create: if isAdmin()
         && isValidId(staffId)
         && request.resource.data.id == staffId
         && !request.resource.data.keys().hasAny(['password'])
@@ -199,8 +214,24 @@ service cloud.firestore {
         && request.resource.data.name.size() <= 200
         && request.resource.data.username is string
         && request.resource.data.username.size() <= 100
-        && isValidRole(request.resource.data.role);
-      allow delete: if isAdmin() && isValidId(staffId);
+        && isValidRole(request.resource.data.role)
+        && request.resource.data.status in ['Active', 'Deactivated'];
+      allow update: if isAdmin()
+        && isValidId(staffId)
+        && request.resource.data.id == staffId
+        && !request.resource.data.keys().hasAny(['password'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 200
+        && request.resource.data.username is string
+        && request.resource.data.username.size() <= 100
+        && isValidRole(request.resource.data.role)
+        && request.resource.data.status in ['Active', 'Deactivated']
+        && (request.resource.data.id != get(accountPath()).data.staffId
+          || request.resource.data.role == resource.data.role)
+        && (resource.data.role != 'Admin'
+          || (request.resource.data.role == 'Admin'
+            && request.resource.data.status == 'Active'));
+      allow delete: if false;
     }
 
     match /settings/{settingsId} {

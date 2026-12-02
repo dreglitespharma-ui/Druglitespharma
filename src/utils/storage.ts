@@ -1,3 +1,4 @@
+import { signOut } from 'firebase/auth';
 import { 
   Medicine, 
   SaleBill, 
@@ -21,7 +22,7 @@ import {
 } from '../data/initialData';
 import { IDBStorage } from './idbStorage';
 import { FirestoreSyncService } from '../firebase/firestoreService';
-import { FIREBASE_PROJECT_ID, FIRESTORE_DATABASE_ID, testFirestoreConnection } from '../firebase/config';
+import { auth, FIREBASE_PROJECT_ID, FIRESTORE_DATABASE_ID, testFirestoreConnection } from '../firebase/config';
 
 export const STORAGE_KEYS = {
   SETTINGS: 'drugs_lites_settings_v2',
@@ -290,6 +291,13 @@ export class StorageService {
             memoryCache.staff = sanitizeStaffList(cloudStaff);
             this.notifySubscribers();
           },
+          onStaffAccessRevoked: (message) => {
+            cloudStatus = { ...cloudStatus, error: message };
+            this.notifySubscribers();
+            void signOut(auth).catch(error => {
+              console.error('[StorageService] Could not sign out a revoked staff session:', error);
+            });
+          },
           onSettingsSync: (cloudSettings) => {
             if (cloudSettings) {
               memoryCache.settings = cloudSettings;
@@ -490,6 +498,11 @@ export class StorageService {
     memoryCache.staff.forEach(s => {
       FirestoreSyncService.saveStaff(s).catch(console.error);
     });
+    this.notifySubscribers();
+  }
+
+  static replaceStaffCache(staffList: StaffMember[]): void {
+    memoryCache.staff = sanitizeStaffList(staffList);
     this.notifySubscribers();
   }
 

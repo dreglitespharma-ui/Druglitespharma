@@ -330,9 +330,10 @@ export default function App() {
     setAuditLogs(StorageService.getAuditLogs());
   };
 
-  const handleUpdateStaff = (updatedStaff: StaffMember) => {
+  const handleUpdateStaff = async (updatedStaff: StaffMember): Promise<void> => {
+    await FirestoreSyncService.saveStaff(updatedStaff);
     const list = staffList.map(s => s.id === updatedStaff.id ? updatedStaff : s);
-    StorageService.saveStaff(list);
+    StorageService.replaceStaffCache(list);
     setStaffList(list);
     if (activeStaff.id === updatedStaff.id) {
       setActiveStaff(updatedStaff);
@@ -341,17 +342,23 @@ export default function App() {
     setAuditLogs(StorageService.getAuditLogs());
   };
 
-  const handleDeleteStaff = (staffId: string) => {
+  const handleDeleteStaff = async (staffId: string): Promise<void> => {
     const target = staffList.find(s => s.id === staffId);
     if (!target) return;
-    const updated = staffList.filter(s => s.id !== staffId);
-    StorageService.saveStaff(updated);
+    await FirestoreSyncService.deactivateStaff(staffId);
+    const updated = staffList.map(staff =>
+      staff.id === staffId ? { ...staff, status: 'Deactivated' as const } : staff
+    );
+    StorageService.replaceStaffCache(updated);
     setStaffList(updated);
-    if (activeStaff.id === staffId && updated.length > 0) {
-      StorageService.setActiveStaff(updated[0].id);
-      setActiveStaff(updated[0]);
+    if (activeStaff.id === staffId) {
+      const nextStaff = updated.find(staff => staff.status === 'Active');
+      if (nextStaff) {
+        StorageService.setActiveStaff(nextStaff.id);
+        setActiveStaff(nextStaff);
+      }
     }
-    StorageService.addAuditLog('STAFF_DELETED', `Deleted staff account ${target.name} (@${target.username})`);
+    StorageService.addAuditLog('STAFF_DEACTIVATED', `Deactivated staff account ${target.name} (@${target.username})`);
     setAuditLogs(StorageService.getAuditLogs());
   };
 

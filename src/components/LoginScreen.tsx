@@ -112,7 +112,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         code === 'auth/operation-not-allowed'
           ? 'Email/password sign-in is disabled in this Firebase project. Ask the project administrator to enable Email/Password under Firebase Console → Authentication → Sign-in method.'
           : code === 'auth/invalid-credential' || code === 'auth/user-not-found' || code === 'auth/wrong-password'
-            ? 'Email or password is incorrect, or this account is not authorized for this pharmacy.'
+            ? 'Email or password is incorrect.'
+            : code === 'permission-denied'
+              ? 'Firebase could not verify staff access. Ask the administrator to confirm the published Firestore rules and approved staff link.'
+              : code === 'unavailable' || code === 'auth/network-request-failed'
+                ? 'Could not reach Firebase. Check your connection and try again.'
             : err instanceof Error
               ? err.message
               : 'Could not sign in. Check your connection and contact the store administrator.'

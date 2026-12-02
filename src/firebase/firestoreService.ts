@@ -132,6 +132,7 @@ export interface CloudSyncCallbacks {
   onPurchasesSync?: (purchases: PurchaseInward[]) => void;
   onExpensesSync?: (expenses: StoreExpense[]) => void;
   onStaffSync?: (staff: StaffMember[]) => void;
+  onStaffAccessRevoked?: (message: string) => void;
   onSettingsSync?: (settings: StoreSettings) => void;
   onAuditLogsSync?: (logs: AuditLogEntry[]) => void;
   onConnectionChange?: (status: { isConnected: boolean; isSyncing: boolean; lastSyncTime: Date | null; error?: string }) => void;
@@ -225,7 +226,51 @@ export class FirestoreSyncService {
     }
 
     const account = accountSnapshot.data();
-    const onError = (error: Error) => this.reportListenerError(error, OperationType.LIST, FIRESTORE_COLLECTIONS.STAFF);
+    let accessRevoked = false;
+    const revokeAccess = (message: string) => {
+      if (accessRevoked) return;
+      accessRevoked = true;
+      callbacks.onStaffAccessRevoked?.(message);
+    };
+    const onAuthorizationError = (error: Error & { code?: string }) => {
+      if (error.code === 'permission-denied') {
+        revokeAccess('Your pharmacy staff access is no longer authorized. Sign in again or contact an administrator.');
+      }
+      this.reportListenerError(error, OperationType.LIST, FIRESTORE_COLLECTIONS.STAFF);
+    };
+    const accountUnsubscribe = onSnapshot(
+      doc(db, 'staff_accounts', user.uid),
+      snapshot => {
+        const currentAccount = snapshot.data();
+        if (
+          !snapshot.exists() ||
+          currentAccount?.enabled !== true ||
+          currentAccount.staffId !== account.staffId ||
+          currentAccount.role !== account.role
+        ) {
+          revokeAccess('Your pharmacy account access has been disabled. Sign in again or contact an administrator.');
+        }
+      },
+      onAuthorizationError
+    );
+    const profileUnsubscribe = onSnapshot(
+      doc(db, FIRESTORE_COLLECTIONS.STAFF, account.staffId),
+      snapshot => {
+        if (!snapshot.exists()) {
+          revokeAccess('Your pharmacy staff profile is no longer active. Sign in again or contact an administrator.');
+          return;
+        }
+        const profile = snapshot.data();
+        if (
+          profile.id !== account.staffId ||
+          profile.status !== 'Active' ||
+          profile.role !== account.role
+        ) {
+          revokeAccess('Your pharmacy staff profile is no longer active. Sign in again or contact an administrator.');
+        }
+      },
+      onAuthorizationError
+    );
     const unsubscribe = account.role === 'Admin'
       ? onSnapshot(
           collection(db, FIRESTORE_COLLECTIONS.STAFF),
@@ -234,7 +279,7 @@ export class FirestoreSyncService {
             snapshot.forEach(item => list.push(this.sanitizeStaffRecord(item.data())));
             if (callbacks.onStaffSync && list.length > 0) callbacks.onStaffSync(list);
           },
-          onError
+          onAuthorizationError
         )
       : onSnapshot(
           doc(db, FIRESTORE_COLLECTIONS.STAFF, account.staffId),
@@ -243,13 +288,16 @@ export class FirestoreSyncService {
               callbacks.onStaffSync([this.sanitizeStaffRecord(snapshot.data())]);
             }
           },
-          onError
+          onAuthorizationError
         );
 
     if (this.isSubscribed && generation === this.syncGeneration) {
       this.unsubscribers.push(unsubscribe);
+      this.unsubscribers.push(accountUnsubscribe, profileUnsubscribe);
     } else {
       unsubscribe();
+      accountUnsubscribe();
+      profileUnsubscribe();
     }
   }
 
@@ -305,30 +353,43 @@ export class FirestoreSyncService {
       throw new Error('Sign in before loading a staff profile.');
     }
 
-    const accountSnapshot = await getDoc(doc(db, 'staff_accounts', user.uid));
+    const accountSnapshot = await getDocFromServer(doc(db, 'staff_accounts', user.uid));
     if (!accountSnapshot.exists()) {
       throw new Error('This Firebase account is not linked to an authorized pharmacy staff profile.');
     }
 
     const account = accountSnapshot.data();
     if (account.enabled !== true || typeof account.staffId !== 'string' || typeof account.role !== 'string') {
-      throw new Error('This pharmacy staff account is inactive or is missing its role configuration.');
+      throw new Error('This pharmacy staff account is disabled or is missing its role configuration. Contact an administrator.');
     }
 
-    const staffSnapshot = await getDoc(doc(db, FIRESTORE_COLLECTIONS.STAFF, account.staffId));
+    const requestSnapshot = await getDocFromServer(doc(db, 'account_requests', user.uid));
+    if (requestSnapshot.exists() && requestSnapshot.data().status !== 'approved') {
+      const requestStatus = requestSnapshot.data().status;
+      throw new Error(
+        requestStatus === 'pending'
+          ? 'Your pharmacy access request is still pending administrator approval.'
+          : requestStatus === 'rejected'
+            ? 'Your pharmacy access request was rejected. Contact an administrator if you believe this is incorrect.'
+            : 'Your pharmacy access request is not approved. Contact an administrator for help.'
+      );
+    }
+
+    const staffSnapshot = await getDocFromServer(doc(db, FIRESTORE_COLLECTIONS.STAFF, account.staffId));
     if (!staffSnapshot.exists()) {
       throw new Error('The staff profile linked to this Firebase account could not be found.');
     }
 
     const rawStaff = staffSnapshot.data();
     const staff = this.sanitizeStaffRecord(rawStaff);
-    if (
-      staff.id !== account.staffId ||
-      staff.status !== 'Active' ||
-      staff.role !== account.role ||
-      (user.email && staff.email.toLowerCase() !== user.email.toLowerCase())
-    ) {
+    if (staff.status !== 'Active') {
+      throw new Error('This pharmacy staff profile is deactivated. Contact an administrator to restore access.');
+    }
+    if (staff.id !== account.staffId || staff.role !== account.role) {
       throw new Error('The Firebase account and active pharmacy staff profile do not match.');
+    }
+    if (user.email && staff.email.toLowerCase() !== user.email.toLowerCase()) {
+      throw new Error('This Firebase login email does not match the approved staff profile.');
     }
 
     if (account.role === 'Admin' && 'password' in rawStaff) {
@@ -345,8 +406,17 @@ export class FirestoreSyncService {
     }
 
     const requestRef = doc(db, 'account_requests', user.uid);
-    const existing = await getDoc(requestRef);
-    if (existing.exists() && existing.data().status === 'pending') return;
+    const existing = await getDocFromServer(requestRef);
+    if (existing.exists()) {
+      const requestStatus = existing.data().status;
+      if (requestStatus === 'pending') return;
+      if (requestStatus === 'approved') {
+        throw new Error('Your access request is approved, but the staff login link is missing. Contact an administrator to review your account.');
+      }
+      if (requestStatus !== 'rejected') {
+        throw new Error('Your access request has an unexpected status. Contact an administrator for help.');
+      }
+    }
 
     await setDoc(requestRef, {
       uid: user.uid,
@@ -370,8 +440,61 @@ export class FirestoreSyncService {
   static async approveAccountRequest(request: StaffAccountRequest, role: StaffRole): Promise<void> {
     if (!isStaffRole(role)) throw new Error('Select a valid staff role before approving this request.');
 
-    const staffId = `staff-${request.uid}`;
+    const requestRef = doc(db, 'account_requests', request.uid);
+    const currentRequest = await getDocFromServer(requestRef);
+    if (
+      !currentRequest.exists() ||
+      currentRequest.data().status !== 'pending' ||
+      currentRequest.data().uid !== request.uid ||
+      currentRequest.data().email?.toLowerCase() !== request.email.toLowerCase()
+    ) {
+      throw new Error('This access request is no longer pending or does not match the submitted request. Refresh the list and try again.');
+    }
+
+    const staffRecords = await getDocsFromServer(collection(db, FIRESTORE_COLLECTIONS.STAFF));
+    const matchingProfiles = staffRecords.docs.filter(profile =>
+      typeof profile.data().email === 'string' &&
+      profile.data().email.toLowerCase() === request.email.toLowerCase()
+    );
+    matchingProfiles.sort((left, right) => {
+      const leftMatchesUid = left.id === `staff-${request.uid}`;
+      const rightMatchesUid = right.id === `staff-${request.uid}`;
+      if (leftMatchesUid !== rightMatchesUid) return leftMatchesUid ? -1 : 1;
+      return left.id.localeCompare(right.id);
+    });
+
+    let matchedProfile: (typeof staffRecords.docs)[number] | undefined;
+    for (const profile of matchingProfiles) {
+      const linkedAccounts = await getDocsFromServer(query(
+        collection(db, 'staff_accounts'),
+        where('staffId', '==', profile.id)
+      ));
+      if (linkedAccounts.docs.every(account => account.id === request.uid)) {
+        matchedProfile = profile;
+        break;
+      }
+    }
+    if (matchingProfiles.length > 0 && !matchedProfile) {
+      throw new Error('All staff profiles for this email are linked to another Firebase login. Contact an administrator to review access.');
+    }
+
+    const staffId = matchedProfile?.id || `staff-${request.uid}`;
+    if (matchedProfile && matchedProfile.data().id !== staffId) {
+      throw new Error('The existing staff profile has an inconsistent ID. Correct it before approving access.');
+    }
+
+    const accountRef = doc(db, 'staff_accounts', request.uid);
+    const existingAccount = await getDocFromServer(accountRef);
+    if (
+      existingAccount.exists() &&
+      (existingAccount.data().enabled === true || existingAccount.data().staffId !== staffId)
+    ) {
+      throw new Error('This Firebase login is already linked to a staff profile. Contact an administrator to review it.');
+    }
+
+    const profile = matchedProfile ? this.sanitizeStaffRecord(matchedProfile.data()) : null;
     const staff: StaffMember = {
+      ...(profile || {}),
       id: staffId,
       name: request.name,
       username: request.email,
@@ -379,17 +502,17 @@ export class FirestoreSyncService {
       email: request.email,
       role,
       status: 'Active',
-      createdDate: new Date().toISOString().slice(0, 10),
+      createdDate: profile?.createdDate || new Date().toISOString().slice(0, 10),
     };
 
     const batch = writeBatch(db);
     batch.set(doc(db, FIRESTORE_COLLECTIONS.STAFF, staffId), staff);
-    batch.set(doc(db, 'staff_accounts', request.uid), {
+    batch.set(accountRef, {
       enabled: true,
       staffId,
       role,
     });
-    batch.update(doc(db, 'account_requests', request.uid), {
+    batch.update(requestRef, {
       status: 'approved',
       staffId,
       role,
@@ -789,22 +912,97 @@ export class FirestoreSyncService {
   static async saveStaff(staff: StaffMember): Promise<void> {
     const docPath = `${FIRESTORE_COLLECTIONS.STAFF}/${staff.id}`;
     try {
-      await setDoc(
-        doc(db, FIRESTORE_COLLECTIONS.STAFF, staff.id),
-        { ...staff, password: deleteField() },
-        { merge: true }
-      );
+      if (!isStaffRole(staff.role)) {
+        throw new Error('Select a valid staff role before saving this profile.');
+      }
+
+      const staffRef = doc(db, FIRESTORE_COLLECTIONS.STAFF, staff.id);
+      const existingSnapshot = await getDocFromServer(staffRef);
+      const staffData = { ...staff, password: deleteField() };
+      if (!existingSnapshot.exists()) {
+        await setDoc(staffRef, staffData, { merge: true });
+        return;
+      }
+
+      const existingStaff = this.sanitizeStaffRecord(existingSnapshot.data());
+      if (existingStaff.role === 'Admin' && (staff.role !== 'Admin' || staff.status !== 'Active')) {
+        throw new Error('Administrator accounts are protected and cannot be demoted or deactivated.');
+      }
+
+      const linkedAccounts = await getDocsFromServer(query(
+        collection(db, 'staff_accounts'),
+        where('staffId', '==', staff.id)
+      ));
+      const needsRoleSync = linkedAccounts.docs.some(account => account.data().role !== staff.role);
+
+      if (existingStaff.role !== staff.role || needsRoleSync) {
+        const user = auth.currentUser;
+        if (!user) throw new Error('Sign in as an administrator to change staff roles.');
+
+        const actorAccount = await getDocFromServer(doc(db, 'staff_accounts', user.uid));
+        if (!actorAccount.exists() || actorAccount.data().enabled !== true || actorAccount.data().role !== 'Admin') {
+          throw new Error('Only an active Admin account can change staff roles.');
+        }
+        if (actorAccount.data().staffId === staff.id) {
+          throw new Error('You cannot change your own staff role.');
+        }
+
+        if (linkedAccounts.docs.some(account => account.data().role === 'Admin' && staff.role !== 'Admin')) {
+          throw new Error('Administrator account roles are protected and cannot be changed.');
+        }
+        if (linkedAccounts.docs.some(account =>
+          account.id === user.uid && account.data().role !== staff.role
+        )) {
+          throw new Error('You cannot change your own staff role.');
+        }
+
+        const batch = writeBatch(db);
+        batch.set(staffRef, staffData, { merge: true });
+        linkedAccounts.docs
+          .filter(account => account.data().role !== staff.role)
+          .forEach(account => batch.update(account.ref, { role: staff.role }));
+        await batch.commit();
+        return;
+      }
+
+      await setDoc(staffRef, staffData, { merge: true });
     } catch (error) {
+      if (error instanceof Error && !('code' in error)) throw error;
       handleFirestoreError(error, OperationType.WRITE, docPath);
     }
   }
 
-  static async deleteStaff(id: string): Promise<void> {
+  static async deactivateStaff(id: string): Promise<void> {
     const docPath = `${FIRESTORE_COLLECTIONS.STAFF}/${id}`;
+    const staffRef = doc(db, FIRESTORE_COLLECTIONS.STAFF, id);
+    const staffSnapshot = await getDocFromServer(staffRef).catch(error =>
+      handleFirestoreError(error, OperationType.GET, docPath)
+    );
+
+    if (!staffSnapshot.exists()) {
+      throw new Error('The staff profile no longer exists. Refresh the staff list and try again.');
+    }
+
+    const staff = this.sanitizeStaffRecord(staffSnapshot.data());
+    if (staff.role === 'Admin') {
+      throw new Error('Administrator accounts are protected and cannot be deactivated from Staff Management.');
+    }
+
+    const linkedAccounts = await getDocsFromServer(
+      query(collection(db, 'staff_accounts'), where('staffId', '==', id))
+    ).catch(error => handleFirestoreError(error, OperationType.LIST, 'staff_accounts'));
+
+    if (linkedAccounts.docs.some(account => account.data().role === 'Admin')) {
+      throw new Error('The linked administrator account is protected and cannot be deactivated.');
+    }
+
+    const batch = writeBatch(db);
+    batch.update(staffRef, { status: 'Deactivated' });
+    linkedAccounts.docs.forEach(account => batch.update(account.ref, { enabled: false }));
     try {
-      await deleteDoc(doc(db, FIRESTORE_COLLECTIONS.STAFF, id));
+      await batch.commit();
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, docPath);
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
     }
   }
 
